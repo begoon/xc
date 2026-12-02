@@ -74,35 +74,27 @@ push:
     subprocess.run(["git", "push"], check=True)
 
 publish:
-    #!/usr/bin/env python3
-    import sys, json, urllib.request
-    sys.path.insert(0, ".")
-    from xc import VERSION, _parse_version
+    #!/usr/bin/env bash
+    set -euo pipefail
 
-    local = _parse_version(f'VERSION = "{VERSION}"')
-    url = "https://pypi.org/pypi/xcfm/json"
-    with urllib.request.urlopen(url) as r:
-        pypi_version = json.loads(r.read())["info"]["version"]
-    remote = _parse_version(f'VERSION = "{pypi_version}"')
+    if ! git diff --quiet HEAD --; then
+        echo 'Commit the release changes before publishing.' >&2
+        exit 1
+    fi
+    git fetch origin main
+    if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+        echo 'Push the release commit to origin/main before publishing.' >&2
+        exit 1
+    fi
 
-    lv = ".".join(str(x) for x in local)
-    rv = ".".join(str(x) for x in remote)
-    print(f"local {lv}, pypi {rv}")
-    if local <= remote:
-        sys.exit(f"local version {lv} must be higher than pypi {rv}")
-
-    import subprocess, shutil
-    shutil.rmtree("dist", ignore_errors=True)
-    subprocess.run(["uv", "build"], check=True)
-    subprocess.run(["op", "run", "--env-file=secrets.op", "--", "uv", "publish"], check=True)
-    print(f"published {lv}")
-
-    tag = f"v{lv}"
-    subject = subprocess.run(
-        ["git", "log", "-1", "--format=%s"],
-        check=True, capture_output=True, text=True,
-    ).stdout.strip()
-    message = subject if subject.startswith(f"release: {lv}") else f"release: {lv}"
-    subprocess.run(["git", "tag", "-a", tag, "-m", message], check=True)
-    subprocess.run(["git", "push", "origin", tag], check=True)
-    print(f"tagged {tag}")
+    version=$(just version)
+    tag="v$version"
+    if tagged_commit=$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}"); then
+        if [[ "$tagged_commit" != "$(git rev-parse HEAD)" ]]; then
+            echo "$tag already points to another commit." >&2
+            exit 1
+        fi
+    else
+        git tag -a "$tag" -m "Release $version"
+    fi
+    git push origin "refs/tags/$tag"

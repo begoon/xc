@@ -1,0 +1,119 @@
+name: Publish xcfm
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: '3.11'
+      - name: Verify the release tag
+        id: release
+        run: |
+          version=$(uv run --no-project python -c 'from xc import VERSION; print(VERSION)')
+          test "$GITHUB_REF_NAME" = "v$version"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Run tests
+        run: uv run --no-project python -m unittest discover -s tests
+      - name: Build and check distributions
+        run: |
+          uv build --no-sources --python 3.11
+          uvx twine check --strict dist/*.tar.gz dist/*.whl
+      - name: Run the wheel outside the checkout
+        run: |
+          wheel=$(realpath dist/*.whl)
+          work=$(mktemp -d)
+          uv venv --python 3.11 "$work/venv"
+          uv pip install --python "$work/venv/bin/python" --no-deps "$wheel"
+          cd "$work"
+          status=0
+          output=$("$work/venv/bin/xcfm" missing 2>&1) || status=$?
+          test "$status" -eq 1
+          test "$output" = 'not a directory: missing'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributions
+          path: |
+            dist/*.tar.gz
+            dist/*.whl
+          if-no-files-found: error
+
+  testpypi:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/xcfm/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  verify-testpypi:
+    needs: [build, testpypi]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist
+      - name: Verify TestPyPI release files
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          curl --fail --silent --show-error --retry 12 --retry-all-errors \
+            --retry-delay 5 --max-time 15 \
+            "https://test.pypi.org/pypi/xcfm/$VERSION/json" -o release.json
+          python3 - <<'PYTHON'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          release = json.loads(Path("release.json").read_text())
+          assert release["info"]["version"] == os.environ["VERSION"]
+          published = {
+              file["filename"]: file["digests"]["sha256"] for file in release["urls"]
+          }
+          built = {
+              path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+              for path in Path("dist").iterdir()
+          }
+          assert published == built, f"TestPyPI files differ: {published} != {built}"
+          PYTHON
+
+  pypi:
+    needs: verify-testpypi
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/xcfm/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
