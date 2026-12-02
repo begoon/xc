@@ -6,6 +6,14 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.47] - 2026-12-02
+
+### Changed
+
+- Publish tagged releases through GitHub Actions with Trusted Publishing.
+  Verify the distributions on TestPyPI before publishing the same files to
+  PyPI.
+
 ## [0.2.46] - 2026-12-02
 
 ### Fixed
@@ -294,7 +302,8 @@ accurately.
 - Install script issues.
 - Miscellaneous small fixes.
 
-[Unreleased]: https://github.com/begoon/xc/compare/v0.2.46...HEAD
+[Unreleased]: https://github.com/begoon/xc/compare/v0.2.47...HEAD
+[0.2.47]: https://github.com/begoon/xc/compare/v0.2.46...v0.2.47
 [0.2.46]: https://github.com/begoon/xc/compare/v0.2.45...v0.2.46
 [0.2.45]: https://github.com/begoon/xc/compare/v0.2.44...v0.2.45
 [0.2.36]: https://github.com/begoon/xc/compare/v0.2.35...v0.2.36
