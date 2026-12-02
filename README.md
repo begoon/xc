@@ -131,6 +131,7 @@ Press `x` to open the **command** menu:
 | `g` | **Chdir** -- type a path to navigate to                             |
 
 Copy and move operations use the inactive panel's current path as the default destination. A prompt lets you edit the destination before confirming.
+When both panels are local, replace the destination with a new filename to make a copy in the active directory. Relative paths also start from the active directory.
 
 Local copies preserve permission bits (including executable and read-only modes),
 access/modification times, ownership, symlinks, and supported native metadata.

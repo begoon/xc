@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "0.2.45"
+VERSION = "0.2.46"
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -4660,6 +4660,12 @@ class App:
         src_panel = self.panels[self.active]
         dst_panel = self.panels[1 - self.active]
         src_path = vfs_join(src_panel.fs, src_panel.path, src)
+        if isinstance(dst_panel.fs, LocalFS):
+            if not dest:
+                self.set_error("enter a destination path or filename")
+                return False
+            if isinstance(src_panel.fs, LocalFS):
+                dest = os.path.join(src_panel.path, dest)
         if dest.endswith("/"):
             dest += os.path.basename(src)
         elif isinstance(dst_panel.fs, LocalFS) and os.path.isdir(dest):

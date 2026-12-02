@@ -6,6 +6,14 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.46] - 2026-12-02
+
+### Fixed
+
+- Resolve relative copy and move destinations from the active directory when
+  both panels are local, so entering a new filename creates a sibling copy.
+- Prompt for a path or filename when the local destination is empty.
+
 ## [0.2.45] - 2026-11-28
 
 ### Added
@@ -286,7 +294,8 @@ accurately.
 - Install script issues.
 - Miscellaneous small fixes.
 
-[Unreleased]: https://github.com/begoon/xc/compare/v0.2.45...HEAD
+[Unreleased]: https://github.com/begoon/xc/compare/v0.2.46...HEAD
+[0.2.46]: https://github.com/begoon/xc/compare/v0.2.45...v0.2.46
 [0.2.45]: https://github.com/begoon/xc/compare/v0.2.44...v0.2.45
 [0.2.36]: https://github.com/begoon/xc/compare/v0.2.35...v0.2.36
 [0.2.35]: https://github.com/begoon/xc/compare/v0.2.34...v0.2.35

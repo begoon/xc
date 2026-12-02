@@ -1,3 +1,4 @@
+from contextlib import chdir
 import errno
 import gzip
 import io
@@ -99,6 +100,17 @@ class AttributeTests(unittest.TestCase):
         self.assertTrue(self.a.do_copy(src.name, str(self.dst)), self.a.err_msg)
         self.assert_metadata(src, dst)
         self.assertEqual(dst.read_bytes(), b"payload")
+
+    def test_copy_to_bare_filename_uses_active_directory(self):
+        src = self.file("original.txt")
+        sibling = self.src / "duplicate.txt"
+        with chdir(self.root):
+            self.a._exec_copy_move(False, src.name, None, sibling.name)
+        self.assertTrue(sibling.is_file(), self.a.err_msg)
+        self.assertEqual(sibling.read_bytes(), b"payload")
+        self.assertEqual(src.read_bytes(), b"payload")
+        self.assertFalse((self.root / sibling.name).exists())
+        self.assertFalse((self.dst / sibling.name).exists())
 
     def test_directory_metadata_applied_after_children(self):
         d = self.src / "directory"
