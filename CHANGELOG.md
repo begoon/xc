@@ -6,6 +6,8 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.49] - 2026-12-03
+
 ### Added
 
 - Browse jBASE J3 and JP hashed files in the same way as J4 and JR ones.
@@ -313,7 +315,8 @@ accurately.
 - Install script issues.
 - Miscellaneous small fixes.
 
-[Unreleased]: https://github.com/begoon/xc/compare/v0.2.48...HEAD
+[Unreleased]: https://github.com/begoon/xc/compare/v0.2.49...HEAD
+[0.2.49]: https://github.com/begoon/xc/compare/v0.2.48...v0.2.49
 [0.2.48]: https://github.com/begoon/xc/compare/v0.2.47...v0.2.48
 [0.2.47]: https://github.com/begoon/xc/compare/v0.2.46...v0.2.47
 [0.2.46]: https://github.com/begoon/xc/compare/v0.2.45...v0.2.46
