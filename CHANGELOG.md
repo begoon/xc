@@ -6,6 +6,10 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Browse jBASE J3 and JP hashed files in the same way as J4 and JR ones.
+
 ## [0.2.48] - 2026-12-03
 
 ### Added

@@ -1472,6 +1472,8 @@ class CompressedFS(VFS):
 
 JBASE_J4_MAGIC = b"JBC__HS4"
 JBASE_JR_MAGIC = b"JBC__HSR"
+JBASE_J3_MAGIC = b"JBC__HS3"
+JBASE_JP_MAGIC = b"JBC__HSP"
 # Attribute, value and subvalue marks, outermost first
 JBASE_MARKS = (b"\xfe", b"\xfd", b"\xfc")
 
@@ -1709,8 +1711,102 @@ class JRReader(JBaseReader):
         return bytes(out[:length])
 
 
+class J3Reader(JBaseReader):
+    """J3, and JP with 8-byte file offsets (`POINTER`)."""
+
+    label = "J3"
+    POINTER = 4  # size of a file offset
+    RECORD_HEADER = 0x0C
+    OUTSIDE = 0x10000  # in the key length field: the body is out of the group
+    BASE, OVERFLOW, DATA = 1, 2, 3  # frame types
+
+    def __init__(self, f: io.BufferedReader) -> None:
+        super().__init__(f)
+        size = self.POINTER
+        head = self.read(0, 0x28 + 3 * size)
+        self.frame_size = jbase_int(head, 0x08, 4)
+        self.count = jbase_int(head, 0x10, 4)
+        self.offset = jbase_int(head, 0x24, size)
+        # Frame header: next (P), previous (P), type (4), then by type
+        self.kind = 2 * size
+        self.used = 2 * size + 4
+        self.base_header = 2 * size + 20
+        self.overflow_header = 2 * size + 12
+        self.data_header = 2 * size + 4
+        if self.frame_size <= self.base_header or not self.count:
+            raise OSError("damaged jBASE file: bad header")
+
+    def groups(self) -> Iterator[tuple[int, bytes]]:
+        for n in range(self.count):
+            at = self.offset + n * self.frame_size
+            yield at, self.group(at)
+
+    def group(self, at: int) -> bytes:
+        """The used bytes of a group's first frame and overflow frames."""
+        frame = self.read(at, self.frame_size)
+        if jbase_int(frame, self.kind, 4) != self.BASE:
+            raise OSError("damaged jBASE file: bad group frame")
+        # JP keeps a size hint in the high half of the used field
+        used = jbase_int(frame, self.used, 4) & 0xFFFF
+        data = bytearray(frame[self.base_header : used])
+        limit = os.fstat(self.f.fileno()).st_size // self.frame_size
+        following = jbase_int(frame, 0, self.POINTER)
+        while following:
+            limit -= 1
+            frame = self.read(following, self.frame_size)
+            if limit < 0 or jbase_int(frame, self.kind, 4) != self.OVERFLOW:
+                raise OSError("damaged jBASE file: bad chain")
+            used = jbase_int(frame, self.used, 4)
+            data += frame[self.overflow_header : used]
+            following = jbase_int(frame, 0, self.POINTER)
+        return bytes(data)
+
+    def parse(self, data: bytes) -> Iterator[tuple[int, bytes, int, int]]:
+        at = 0
+        while len(data) - at > self.RECORD_HEADER:
+            field = jbase_int(data, at, 4)
+            key_length = field & 0xFFFF
+            length = jbase_int(data, at + 4, 4)
+            key_start = at + self.RECORD_HEADER
+            key = data[key_start : key_start + key_length]
+            if data[key_start + key_length : key_start + key_length + 1] != (
+                b"\xff"
+            ):
+                raise OSError("damaged jBASE file: bad record")
+            yield at, key, length, jbase_int(data, at + 8, 4)
+            if field & self.OUTSIDE:
+                at += self.RECORD_HEADER + key_length + 1 + self.POINTER
+            else:
+                at += self.RECORD_HEADER + key_length + length + 2
+
+    def body(self, data: bytes, at: int) -> bytes:
+        field = jbase_int(data, at, 4)
+        length = jbase_int(data, at + 4, 4)
+        start = at + self.RECORD_HEADER + (field & 0xFFFF) + 1
+        if not field & self.OUTSIDE:
+            if start + length > len(data):
+                raise OSError("damaged jBASE file: short record")
+            return data[start : start + length]
+        out = bytearray()
+        pointer = jbase_int(data, start, self.POINTER)
+        while pointer and len(out) < length:
+            frame = self.read(pointer, self.frame_size)
+            if jbase_int(frame, self.kind, 4) != self.DATA:
+                raise OSError("damaged jBASE file: bad body frame")
+            out += frame[self.data_header :]
+            pointer = jbase_int(frame, 0, self.POINTER)
+        if len(out) < length:
+            raise OSError("damaged jBASE file: short record")
+        return bytes(out[:length])
+
+
+class JPReader(J3Reader):
+    label = "JP"
+    POINTER = 8
+
+
 class JBaseFS(VFS):
-    """Read-only view of a jBASE J4 or JR hashed file.
+    """Read-only view of a jBASE J3, J4, JP or JR hashed file.
 
     Records are directories named by their keys. A record holds its
     attributes, an attribute with several values holds its values, and a
@@ -1722,6 +1818,8 @@ class JBaseFS(VFS):
     READERS: dict[bytes, type[JBaseReader]] = {
         JBASE_J4_MAGIC: J4Reader,
         JBASE_JR_MAGIC: JRReader,
+        JBASE_J3_MAGIC: J3Reader,
+        JBASE_JP_MAGIC: JPReader,
     }
 
     def __init__(self) -> None:

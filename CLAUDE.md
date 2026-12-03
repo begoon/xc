@@ -77,8 +77,8 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 
 ### JBaseFS
 
-- Read-only VFS for jBASE J4 (`JBC__HS4`) and JR (`JBC__HSR`) hashed files, label `J4`/`JR`; `probe` matches the 8-byte magic only, so it is first in `probes`. The formats are described in the `jbc-internals` repository (`J4-FORMAT.md`, `JR-FORMAT.md`)
-- `J4Reader`/`JRReader` (`JBaseReader`) scan groups; `enter` indexes every record once as `JBaseRecord` (group offset + offset in the group), bodies are read on demand with the last record cached
+- Read-only VFS for jBASE J4 (`JBC__HS4`), JR (`JBC__HSR`), J3 (`JBC__HS3`) and JP (`JBC__HSP`) hashed files, labelled by type; `probe` matches the 8-byte magic only, so it is first in `probes`. The formats are described in the `jbc-internals` repository (`J4-FORMAT.md`, `JR-FORMAT.md`)
+- `J4Reader`/`JRReader`/`J3Reader` (`JBaseReader`) scan groups, and `JPReader` is `J3Reader` with 8-byte file offsets; `enter` indexes every record once as `JBaseRecord` (group offset + offset in the group), bodies are read on demand with the last record cached
 - Paths are `record/attribute/value/subvalue`; a node is a directory when it contains a lower mark (`JBASE_MARKS`), positions are zero padded for `sort_files`, keys are escaped by `jbase_name()`
 - `Panel.enter` checks the magic before running an executable file: jBASE data files often have execute bits
 - Local files only: not in `enter_archive_copy()`'s `archive_types`, which pre-checks by name

@@ -92,13 +92,38 @@ class JBaseFSTest(unittest.TestCase):
     def test_jr(self):
         self.check("sample.jr", "JR")
 
+    def check_tafc(self, name, label):
+        """A file made by TAFC, with TAFC's own listing of its records:
+        key, length, first byte and last byte, in SELECT order."""
+        fs = enter(name)
+        self.addCleanup(fs.leave)
+        self.assertEqual(fs.label, label)
+        expected = [
+            line.split(" ")
+            for line in (DATA / (name + ".list")).read_text().splitlines()
+        ]
+        files = fs.read_dir("")
+        self.assertEqual([f.name for f in files], [e[0] for e in expected])
+        for f, (key, length, first, last) in zip(files, expected):
+            self.assertEqual(f.size, int(length))
+            self.assertEqual(f.mod_time, 1800000000.0)
+            body = fs.read_file(key + "/1").read()
+            self.assertEqual(body, bytes([int(first)]) * int(length))
+            self.assertEqual(body[-1], int(last))
+
+    def test_j3(self):
+        self.check_tafc("threshold.j3", "J3")
+
+    def test_jp(self):
+        self.check_tafc("threshold.jp", "JP")
+
     def test_probe(self):
         probe = xc.JBaseFS()
         self.assertFalse(probe.probe(b"PK\x03\x04", "sample.j4"))
         self.assertFalse(probe.probe(b"", "sample.j4"))
 
     def test_damaged(self):
-        for name in ("sample.j4", "sample.jr"):
+        for name in ("sample.j4", "sample.jr", "threshold.j3", "threshold.jp"):
             header = (DATA / name).read_bytes()[:32]
             with self.assertRaises(OSError):
                 xc.JBaseFS().enter(header, __file__)
