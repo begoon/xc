@@ -377,6 +377,7 @@ Entering certain files opens them as virtual directories:
 | `.7z`                                             | 7Z      | Browse 7z archives (needs 7-Zip)        |
 | `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp` | ZIP     | Browse Office documents as zip archives |
 | `.gz`, `.bz2`, `.xz`, `.lzma`                     | \-      | View compressed single files            |
+| jBASE J4 and JR files (any name)                  | J4, JR  | Browse jBASE hashed files (read-only)   |
 | `.s3`                                             | S3      | Browse Amazon S3 buckets                |
 | `.gcs`                                            | GCS     | Browse Google Cloud Storage buckets     |
 | `.oci`                                            | OCI     | Browse Oracle Cloud Object Storage      |
@@ -385,6 +386,8 @@ Entering certain files opens them as virtual directories:
 | `.ssh`                                            | SSH     | Browse remote servers over SSH          |
 
 Office documents (`.docx`, `.xlsx`, `.pptx` and OpenDocument `.odt`, `.ods`, `.odp`) are ZIP containers: `Enter` opens them like a zip archive to browse their XML, media and other parts (only if the file really is a ZIP; encrypted Office files are not). 7z archives are read through the 7-Zip command line program (`7zz`, `7z` or `7za` on `PATH`, e.g. `brew install sevenzip` or `apt install 7zip`); without it `.7z` files fall through to the associations. Password-protected 7z archives are not supported. Archives (tar, zip, 7z, Office, `.gz`/`.bz2`/`.xz`) inside a remote such as Google Drive, Dropbox or SSH can be entered too: xc downloads a temporary copy, which is deleted when you leave the archive or exit xc.
+
+jBASE hashed files (J4 and JR, as TAFC writes them) are recognised by their content, not their name. `Enter` shows each record as a directory named by its key. Inside are its attributes, numbered from 1: an attribute with several values is a directory of values, and a value with several subvalues is a directory of subvalues. Numbers are zero padded so that they sort in order. In key names `/`, `%` and control characters are shown as `%XX`. The view is read-only, and works for files on the local disk only.
 
 VFS config files (`.s3`, `.gcs`, `.oci`, `.gdrive`, `.dropbox`, `.ssh`) are simple `key=value` text files. The path header shows the VFS type, e.g. `~/servers/prod.ssh (SSH)`.
 

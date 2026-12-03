@@ -6,6 +6,11 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Browse jBASE J4 and JR hashed files: records are directories that hold
+  their attributes, values and subvalues. Read-only.
+
 ## [0.2.47] - 2026-12-02
 
 ### Changed

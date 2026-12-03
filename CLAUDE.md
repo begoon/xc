@@ -8,7 +8,7 @@ Single-file Python two-panel file manager with virtual filesystem support.
 
 ## Architecture
 
-- **VFS layer**: Abstract `VFS` base class with implementations: `LocalFS`, `TarFS`, `ZipFS`, `SevenZipFS`, `CompressedFS`, `S3FS`, `GCSFS`, `OCIFS`, `GDriveFS`, `DropboxFS`, `SSHFS`, `GrepFS`
+- **VFS layer**: Abstract `VFS` base class with implementations: `LocalFS`, `TarFS`, `ZipFS`, `SevenZipFS`, `CompressedFS`, `JBaseFS`, `S3FS`, `GCSFS`, `OCIFS`, `GDriveFS`, `DropboxFS`, `SSHFS`, `GrepFS`
 - **Panel**: File list panel with VFS stack for nested navigation
 - **App**: Top-level curses app managing two panels, menus, commands, keymaps
 
@@ -74,6 +74,14 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 - `read_file`: `e -so -spd -p -- <archive> <path>`; `-spd` disables wildcards so names with `*`/`[` are literal. 7-Zip exits 0 for a missing name, so `_check_readable` checks `_entries` first and the output length is checked against `Size`
 - `read_files` (tagged copy batch, symlink targets on enter): one `e -so -spd -i@<listfile>` run; the output is the selected files back to back in archive order (`_order`) and is split by listed sizes
 - `_copy_tagged` batches any source with `file_paths()`/`read_files()`/`_batch_data` (`TarFS`, `SevenZipFS`)
+
+### JBaseFS
+
+- Read-only VFS for jBASE J4 (`JBC__HS4`) and JR (`JBC__HSR`) hashed files, label `J4`/`JR`; `probe` matches the 8-byte magic only, so it is first in `probes`. The formats are described in the `jbc-internals` repository (`J4-FORMAT.md`, `JR-FORMAT.md`)
+- `J4Reader`/`JRReader` (`JBaseReader`) scan groups; `enter` indexes every record once as `JBaseRecord` (group offset + offset in the group), bodies are read on demand with the last record cached
+- Paths are `record/attribute/value/subvalue`; a node is a directory when it contains a lower mark (`JBASE_MARKS`), positions are zero padded for `sort_files`, keys are escaped by `jbase_name()`
+- `Panel.enter` checks the magic before running an executable file: jBASE data files often have execute bits
+- Local files only: not in `enter_archive_copy()`'s `archive_types`, which pre-checks by name
 
 ### Archives in Office files and remotes
 

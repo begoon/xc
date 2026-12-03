@@ -40,7 +40,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1464,6 +1464,364 @@ class CompressedFS(VFS):
 
     def leave(self) -> None:
         pass
+
+
+# ---------------------------------------------------------------------------
+# jBASE hashed files (J4, JR)
+# ---------------------------------------------------------------------------
+
+JBASE_J4_MAGIC = b"JBC__HS4"
+JBASE_JR_MAGIC = b"JBC__HSR"
+# Attribute, value and subvalue marks, outermost first
+JBASE_MARKS = (b"\xfe", b"\xfd", b"\xfc")
+
+
+def jbase_int(buf: bytes, at: int, size: int) -> int:
+    if at < 0 or at + size > len(buf):
+        raise OSError("damaged jBASE file")
+    return int.from_bytes(buf[at : at + size], "big")
+
+
+def jbase_name(key: bytes) -> str:
+    """A record key as a file name: `/`, `%` and control bytes escaped."""
+    try:
+        text = key.decode("utf-8")
+    except UnicodeDecodeError:
+        text = key.decode("latin-1")
+    if text in ("", ".", ".."):
+        return "%" + text.replace(".", "%2E")
+    return "".join(
+        f"%{ord(c):02X}" if c in "/%" or ord(c) < 0x20 or ord(c) == 0x7F else c
+        for c in text
+    )
+
+
+@dataclass
+class JBaseRecord:
+    key: bytes
+    size: int
+    mod_time: float
+    group: int  # file offset of the group the record is in
+    at: int  # offset of the record in the group's data
+
+
+class JBaseReader(ABC):
+    """Read-only access to one hashed file, group by group."""
+
+    label = ""
+
+    def __init__(self, f: io.BufferedReader) -> None:
+        self.f = f
+
+    def read(self, at: int, size: int) -> bytes:
+        self.f.seek(at)
+        data = self.f.read(size)
+        if len(data) < size:
+            raise OSError("damaged jBASE file: short read")
+        return data
+
+    @abstractmethod
+    def groups(self) -> Iterator[tuple[int, bytes]]:
+        """Every group in scan order: its file offset and its data."""
+
+    @abstractmethod
+    def group(self, at: int) -> bytes: ...
+
+    @abstractmethod
+    def parse(self, data: bytes) -> Iterator[tuple[int, bytes, int, int]]:
+        """Yield (offset, key, body length, time) for each record."""
+
+    @abstractmethod
+    def body(self, data: bytes, at: int) -> bytes: ...
+
+
+class J4Reader(JBaseReader):
+    label = "J4"
+    FRAME_HEADER = 0x34
+    RECORD_HEADER = 0x10
+
+    def __init__(self, f: io.BufferedReader) -> None:
+        super().__init__(f)
+        head = self.read(0, 0x98)
+        self.frame_size = jbase_int(head, 0x08, 4)
+        # Bodies of this size or more are kept out of the group
+        self.secondary_size = jbase_int(head, 0x0C, 4)
+        self.count = jbase_int(head, 0x10, 4)
+        self.offset = jbase_int(head, 0x28, 8)
+        if self.frame_size <= self.FRAME_HEADER or not self.count:
+            raise OSError("damaged jBASE file: bad header")
+
+    def groups(self) -> Iterator[tuple[int, bytes]]:
+        for n in range(self.count):
+            at = self.offset + n * self.frame_size
+            yield at, self.group(at)
+
+    def group(self, at: int) -> bytes:
+        """A base frame and its overflow frames as one byte string."""
+        frame = self.read(at, self.frame_size)
+        used = jbase_int(frame, 0x30, 4)
+        data = bytearray(frame[self.FRAME_HEADER :])
+        following = jbase_int(frame, 0x08, 4)
+        if following > os.fstat(self.f.fileno()).st_size // self.frame_size:
+            raise OSError("damaged jBASE file: bad chain")
+        for _ in range(following):
+            frame = self.read(jbase_int(frame, 0, 8), self.frame_size)
+            size = jbase_int(frame, 0x30, 4)
+            used += size
+            data += frame[self.FRAME_HEADER : self.FRAME_HEADER + size]
+        return bytes(data[:used])
+
+    def parse(self, data: bytes) -> Iterator[tuple[int, bytes, int, int]]:
+        at = 0
+        while len(data) - at > self.RECORD_HEADER:
+            key_length = jbase_int(data, at, 4) & 0x0FFFFFFF
+            length = jbase_int(data, at + 4, 4)
+            key_start = at + self.RECORD_HEADER
+            key = data[key_start : key_start + key_length]
+            if data[key_start + key_length : key_start + key_length + 1] != (
+                b"\xff"
+            ):
+                raise OSError("damaged jBASE file: bad record")
+            yield at, key, length, jbase_int(data, at + 8, 8)
+            if length < self.secondary_size:
+                at += key_length + length + 0x12
+            else:
+                at += key_length + 0x19
+
+    def body(self, data: bytes, at: int) -> bytes:
+        key_length = jbase_int(data, at, 4) & 0x0FFFFFFF
+        length = jbase_int(data, at + 4, 4)
+        start = at + self.RECORD_HEADER + key_length + 1
+        if length >= self.secondary_size:
+            data, start = self.group(jbase_int(data, start, 8)), 0
+        if start + length > len(data):
+            raise OSError("damaged jBASE file: short record")
+        return data[start : start + length]
+
+
+class JRReader(JBaseReader):
+    label = "JR"
+    TABLE = 0xD8  # offset of the pointer table in the header
+    FRAME_HEADER = 0x18
+    RECORD_HEADER = 0x0C
+    OUTSIDE = 0x10000  # in the key length field: the body is out of the group
+    DATA, POINTERS, BODY = 0xDADA, 0xCAFE, 0xBEEF
+
+    def __init__(self, f: io.BufferedReader) -> None:
+        super().__init__(f)
+        head = self.read(0, 0x1000)
+        self.frame_size = jbase_int(head, 0x08, 4)
+        if self.frame_size <= self.FRAME_HEADER:
+            raise OSError("damaged jBASE file: bad header")
+        internal = [
+            jbase_int(head, at, 4) & 0xFFFF for at in (0x10, 0x40, 0xC4)
+        ]
+        self.internal = internal[: internal.index(0) if 0 in internal else 3]
+        external = [jbase_int(head, 0x84 + 2 * n, 2) for n in range(32)]
+        self.external = external[: external.index(0) if 0 in external else 32]
+        if not self.internal or not self.external:
+            raise OSError("damaged jBASE file: no modulo")
+        self.table = [
+            jbase_int(head, at, 8) for at in range(self.TABLE, 0x1000, 8)
+        ]
+
+    def groups(self) -> Iterator[tuple[int, bytes]]:
+        levels = len(self.internal)
+        seen: set[int] = set()
+
+        def frames(pointer: int, level: int) -> Iterator[tuple[int, bytes]]:
+            if not pointer:
+                return
+            if pointer in seen:
+                raise OSError("damaged jBASE file: frame loop")
+            seen.add(pointer)
+            frame = self.read(pointer, self.frame_size)
+            kind = jbase_int(frame, 0, 2)
+            if kind == self.DATA:
+                yield pointer, self.data(frame)
+            elif kind == self.POINTERS:
+                modulo = self.external[min(level, len(self.external) - 1)]
+                for n in range(modulo):
+                    child = jbase_int(frame, self.FRAME_HEADER + 8 * n, 8)
+                    yield from frames(child, level + 1)
+            else:
+                raise OSError(f"damaged jBASE file: frame type {kind:#06x}")
+
+        def slots(start: int, level: int) -> Iterator[tuple[int, bytes]]:
+            for index in range(self.internal[level]):
+                if start + index >= len(self.table):
+                    raise OSError("damaged jBASE file: bad table")
+                pointer = self.table[start + index]
+                if 0 < pointer <= 0xFFF:
+                    if level + 1 >= levels or pointer < self.TABLE:
+                        raise OSError("damaged jBASE file: bad table")
+                    yield from slots((pointer - self.TABLE) // 8, level + 1)
+                else:
+                    yield from frames(
+                        pointer, 0 if level >= levels - 1 else level
+                    )
+
+        yield from slots(0, 0)
+
+    def data(self, frame: bytes) -> bytes:
+        used = jbase_int(frame, 2, 2)
+        return frame[self.FRAME_HEADER : self.FRAME_HEADER + used]
+
+    def group(self, at: int) -> bytes:
+        return self.data(self.read(at, self.frame_size))
+
+    def parse(self, data: bytes) -> Iterator[tuple[int, bytes, int, int]]:
+        at = 0
+        while len(data) - at > self.RECORD_HEADER:
+            field = jbase_int(data, at, 4)
+            key_length = field & 0xFFFF
+            length = jbase_int(data, at + 4, 4)
+            key_start = at + self.RECORD_HEADER
+            key = data[key_start : key_start + key_length]
+            if data[key_start + key_length : key_start + key_length + 1] != (
+                b"\xff"
+            ):
+                raise OSError("damaged jBASE file: bad record")
+            yield at, key, length, jbase_int(data, at + 8, 4)
+            if field & self.OUTSIDE:
+                at += key_length + 0x15
+            else:
+                at += key_length + length + 0x0E
+
+    def body(self, data: bytes, at: int) -> bytes:
+        field = jbase_int(data, at, 4)
+        length = jbase_int(data, at + 4, 4)
+        start = at + self.RECORD_HEADER + (field & 0xFFFF) + 1
+        if not field & self.OUTSIDE:
+            if start + length > len(data):
+                raise OSError("damaged jBASE file: short record")
+            return data[start : start + length]
+        out = bytearray()
+        pointer = jbase_int(data, start, 8)
+        while pointer and len(out) < length:
+            frame = self.read(pointer, self.frame_size)
+            if jbase_int(frame, 0, 2) != self.BODY:
+                raise OSError("damaged jBASE file: bad body frame")
+            out += frame[self.FRAME_HEADER :]
+            pointer = jbase_int(frame, 0x10, 8)
+        if len(out) < length:
+            raise OSError("damaged jBASE file: short record")
+        return bytes(out[:length])
+
+
+class JBaseFS(VFS):
+    """Read-only view of a jBASE J4 or JR hashed file.
+
+    Records are directories named by their keys. A record holds its
+    attributes, an attribute with several values holds its values, and a
+    value with several subvalues holds its subvalues, each named by its
+    position.
+    """
+
+    label = "J4"
+    READERS: dict[bytes, type[JBaseReader]] = {
+        JBASE_J4_MAGIC: J4Reader,
+        JBASE_JR_MAGIC: JRReader,
+    }
+
+    def __init__(self) -> None:
+        self.reader: JBaseReader | None = None
+        self.records: dict[str, JBaseRecord] = {}
+        self.cached: tuple[str, bytes] = ("", b"")
+
+    def probe(self, header: bytes, filename: str) -> bool:
+        return header[:8] in self.READERS
+
+    def enter(self, header: bytes, filename: str, cwd: str = "") -> VFS:
+        f = open(filename, "rb")
+        try:
+            new_fs = JBaseFS()
+            reader = self.READERS[header[:8]](f)
+            new_fs.reader = reader
+            new_fs.label = reader.label
+            for group, data in reader.groups():
+                for at, key, size, mod_time in reader.parse(data):
+                    name = jbase_name(key)
+                    n = 1
+                    while name in new_fs.records:
+                        n += 1
+                        name = f"{jbase_name(key)}%~{n}"
+                    new_fs.records[name] = JBaseRecord(
+                        key, size, float(mod_time), group, at
+                    )
+        except BaseException:
+            f.close()
+            raise
+        return new_fs
+
+    def _node(self, path: str) -> tuple[JBaseRecord, bytes, int]:
+        """The record, the bytes and the depth (0 = record) a path names."""
+        assert self.reader is not None
+        parts = path.split("/")
+        record = self.records.get(parts[0])
+        if record is None or len(parts) > 4:
+            raise OSError(f"not found: {path}")
+        if self.cached[0] != parts[0]:
+            data = self.reader.group(record.group)
+            self.cached = (parts[0], self.reader.body(data, record.at))
+        node = self.cached[1]
+        for depth, part in enumerate(parts[1:]):
+            pieces = node.split(JBASE_MARKS[depth])
+            if not part.isdigit() or not 0 < int(part) <= len(pieces):
+                raise OSError(f"not found: {path}")
+            node = pieces[int(part) - 1]
+        return record, node, len(parts) - 1
+
+    @staticmethod
+    def _is_dir(node: bytes, depth: int) -> bool:
+        return any(mark in node for mark in JBASE_MARKS[depth:])
+
+    def read_dir(self, path: str) -> list[VFile]:
+        if path == "":
+            return [
+                VFile(
+                    name=name,
+                    size=record.size,
+                    file_type=FILE_TYPE_DIR,
+                    mod_time=record.mod_time,
+                )
+                for name, record in self.records.items()
+            ]
+        record, node, depth = self._node(path)
+        if depth and not self._is_dir(node, depth):
+            raise OSError(f"not a directory: {path}")
+        pieces = node.split(JBASE_MARKS[depth])
+        # Zero padding keeps the positions in order when sorted by name
+        width = len(str(len(pieces)))
+        return [
+            VFile(
+                name=str(n).zfill(width),
+                size=len(piece),
+                file_type=(
+                    FILE_TYPE_DIR
+                    if self._is_dir(piece, depth + 1)
+                    else FILE_TYPE_FILE
+                ),
+                mod_time=record.mod_time,
+            )
+            for n, piece in enumerate(pieces, 1)
+        ]
+
+    def read_file(self, path: str) -> io.IOBase:
+        _, node, depth = self._node(path)
+        if not depth or self._is_dir(node, depth):
+            raise OSError(f"not a file: {path}")
+        return io.BytesIO(node)
+
+    def write_file(self, path: str, data: io.IOBase) -> None:
+        raise OSError("writing to jBASE files not supported")
+
+    def mkdir_all(self, path: str) -> None:
+        raise OSError("creating directories in jBASE files not supported")
+
+    def leave(self) -> None:
+        if self.reader is not None:
+            self.reader.f.close()
 
 
 class S3FS(VFS):
@@ -3185,7 +3543,8 @@ class Panel:
                     pass
         if f.is_executable() and self.on_exec:
             dp = self.disk_path(f.name)
-            if dp:
+            # jBASE data files often carry execute bits: browse, never run
+            if dp and read_header(dp, 8) not in JBaseFS.READERS:
                 self.on_exec(shell_quote(dp))
                 return
         full_path = self.disk_path(f.name)
@@ -3993,6 +4352,7 @@ class App:
 
         local_fs = LocalFS()
         probes: list[VFS] = [
+            JBaseFS(),
             TarFS(),
             ZipFS(),
             SevenZipFS(),
