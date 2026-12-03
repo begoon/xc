@@ -6,6 +6,8 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.48] - 2026-12-03
+
 ### Added
 
 - Browse jBASE J4 and JR hashed files: records are directories that hold
@@ -307,7 +309,8 @@ accurately.
 - Install script issues.
 - Miscellaneous small fixes.
 
-[Unreleased]: https://github.com/begoon/xc/compare/v0.2.47...HEAD
+[Unreleased]: https://github.com/begoon/xc/compare/v0.2.48...HEAD
+[0.2.48]: https://github.com/begoon/xc/compare/v0.2.47...v0.2.48
 [0.2.47]: https://github.com/begoon/xc/compare/v0.2.46...v0.2.47
 [0.2.46]: https://github.com/begoon/xc/compare/v0.2.45...v0.2.46
 [0.2.45]: https://github.com/begoon/xc/compare/v0.2.44...v0.2.45
