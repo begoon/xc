@@ -6,6 +6,12 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.50] - 2026-12-04
+
+### Fixed
+
+- Mark TAR hard links with `&` and display the size of their targets.
+
 ## [0.2.49] - 2026-12-03
 
 ### Added
@@ -315,7 +321,8 @@ accurately.
 - Install script issues.
 - Miscellaneous small fixes.
 
-[Unreleased]: https://github.com/begoon/xc/compare/v0.2.49...HEAD
+[Unreleased]: https://github.com/begoon/xc/compare/v0.2.50...HEAD
+[0.2.50]: https://github.com/begoon/xc/compare/v0.2.49...v0.2.50
 [0.2.49]: https://github.com/begoon/xc/compare/v0.2.48...v0.2.49
 [0.2.48]: https://github.com/begoon/xc/compare/v0.2.47...v0.2.48
 [0.2.47]: https://github.com/begoon/xc/compare/v0.2.46...v0.2.47
