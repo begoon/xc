@@ -590,6 +590,40 @@ class AttributeTests(unittest.TestCase):
             self.assertFalse((self.src / name).exists())
             self.assertEqual((self.dst / name).stat().st_ino, inode)
 
+    def test_tar_hard_links_show_target_size(self):
+        archive = self.root / "hardlinks.tar"
+        with tarfile.open(archive, "w") as tf:
+            target = tarfile.TarInfo("bin/target")
+            target.size = 7
+            tf.addfile(target, io.BytesIO(b"payload"))
+            for name, linkname in (
+                ("alias", "./bin/target"),
+                ("chain", "alias"),
+                ("missing", "absent"),
+            ):
+                link = tarfile.TarInfo(name)
+                link.type = tarfile.LNKTYPE
+                link.linkname = linkname
+                link.mode = 0o755
+                tf.addfile(link)
+            target.size = 2
+            tf.addfile(target, io.BytesIO(b"v2"))
+
+        fs = xc.TarFS().enter(b"", str(archive))
+        self.addCleanup(fs.leave)
+        entries = {entry.name: entry for entry in fs.read_dir("")}
+        for name in ("alias", "chain"):
+            with self.subTest(name=name):
+                entry = entries[name]
+                self.assertEqual(entry.size, 7)
+                row = xc.render_file(entry, 50)
+                self.assertTrue(row.startswith("&" + name))
+                self.assertEqual(row.split(), ["&" + name, "7"])
+                with fs.read_file(name) as data:
+                    self.assertEqual(data.read(), b"payload")
+        self.assertTrue(entries["missing"].is_hardlink())
+        self.assertEqual(entries["missing"].size, 0)
+
     def test_tar_late_directory_header(self):
         archive = self.root / "late.tar"
         with tarfile.open(archive, "w") as tf:

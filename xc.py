@@ -169,6 +169,7 @@ def save_state(st: AppState) -> None:
 FILE_TYPE_FILE = 0
 FILE_TYPE_DIR = 1
 FILE_TYPE_SYMLINK = 2
+FILE_TYPE_HARDLINK = 3
 
 
 @dataclass
@@ -186,6 +187,9 @@ class VFile:
 
     def is_symlink(self) -> bool:
         return self.file_type == FILE_TYPE_SYMLINK
+
+    def is_hardlink(self) -> bool:
+        return self.file_type == FILE_TYPE_HARDLINK
 
     def is_executable(self) -> bool:
         return self.executable
@@ -264,7 +268,9 @@ def render_file(f: VFile, width: int, dir_size: int = -1) -> str:
     else:
         size_str = format_size(f.size).rjust(size_width)
         name_ext = pad_or_truncate(f.name, name_ext_width)
-        if f.executable:
+        if f.is_hardlink():
+            prefix = "&"
+        elif f.executable:
             prefix = "*"
 
     return prefix + name_ext + " " + size_str + " " + date_str
@@ -716,6 +722,7 @@ class TarFS(VFS):
         dirs: dict[str, list[VFile]] = {"": []}
         seen: set[str] = set()
         members: dict[str, tarfile.TarInfo] = {}
+        sizes: dict[str, int] = {}
 
         def ensure_dir_chain(dir_path: str) -> None:
             if not dir_path:
@@ -745,11 +752,17 @@ class TarFS(VFS):
             base = os.path.basename(name)
 
             ft = FILE_TYPE_FILE
+            size = member.size
             if member.isdir():
                 ft = FILE_TYPE_DIR
             elif member.issym():
                 ft = FILE_TYPE_SYMLINK
+            elif member.islnk():
+                ft = FILE_TYPE_HARDLINK
+                # TAR hard links refer to an earlier member by archive path.
+                size = sizes.get(os.path.normpath(member.linkname), 0)
 
+            sizes[name] = size
             members[name] = member
             if member.isdir():
                 dirs.setdefault(name, [])
@@ -761,7 +774,7 @@ class TarFS(VFS):
             dirs.setdefault(d, []).append(
                 VFile(
                     name=base,
-                    size=member.size,
+                    size=size,
                     file_type=ft,
                     mod_time=member.mtime,
                     mode=member.mode,
@@ -6093,6 +6106,8 @@ class App:
                 pass
         else:
             type_str = "dir" if f.is_dir() else "file"
+            if f.is_hardlink():
+                type_str = "hard link"
             dt = (
                 datetime.fromtimestamp(f.mod_time).strftime("%Y-%m-%d %H:%M:%S")
                 if f.mod_time
