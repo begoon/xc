@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "0.2.50"
+VERSION = "0.2.51"
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -1030,6 +1030,7 @@ class ZipFS(VFS):
 
 SEVENZIP_MAGIC = b"7z\xbc\xaf\x27\x1c"
 SEVENZIP_PROGRAMS = ("7zz", "7z", "7za")
+RAR_MAGIC = (b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00")
 
 
 def sevenzip_program() -> str | None:
@@ -1089,10 +1090,12 @@ class SevenZipEntry:
     unix_mode: int = 0  # full st_mode, 0 when the archive has none
     is_dir: bool = False
     encrypted: bool = False
+    link_target: str | None = None
+    data_path: str | None = None
 
     @property
     def is_symlink(self) -> bool:
-        return stat.S_ISLNK(self.unix_mode)
+        return self.link_target is not None or stat.S_ISLNK(self.unix_mode)
 
 
 def parse_7z_listing(text: str) -> list[SevenZipEntry]:
@@ -1134,12 +1137,18 @@ def parse_7z_listing(text: str) -> list[SevenZipEntry]:
             or stat.S_ISDIR(entry.unix_mode)
         )
         entry.encrypted = fields.get("Encrypted") == "+"
+        entry.link_target = fields.get("Symbolic Link") or None
+        entry.data_path = (
+            fields.get("Hard Link") or fields.get("Copy Link") or None
+        )
+        if entry.is_symlink:
+            entry.is_dir = False
         entries.append(entry)
     return entries
 
 
 class SevenZipFS(VFS):
-    """Read-only 7z archives through the 7-Zip command line program.
+    """Read-only archive access through the 7-Zip command line program.
 
     Listing uses `l -slt -ba`; files are streamed with `e -so`. `-spd`
     turns off wildcard matching so names are taken literally, and an
@@ -1147,6 +1156,7 @@ class SevenZipFS(VFS):
     """
 
     label = "7Z"
+    archive_format = "7z"
 
     def __init__(self) -> None:
         self.dirs: dict[str, list[VFile]] | None = None
@@ -1189,10 +1199,14 @@ class SevenZipFS(VFS):
         return proc.stdout
 
     def enter(self, header: bytes, filename: str, cwd: str = "") -> VFS:
-        new_fs = SevenZipFS()
-        new_fs.program = sevenzip_program() or ""
-        if not new_fs.program:
+        program = sevenzip_program()
+        if not program:
             raise OSError("7-Zip program (7zz, 7z or 7za) not found")
+        return self._open(filename, program)
+
+    def _open(self, filename: str, program: str) -> SevenZipFS:
+        new_fs = type(self)()
+        new_fs.program = program
         new_fs.archive_path = filename
         out = new_fs._run(
             ["l", "-slt", "-ba", "-p", "--", filename], "list archive"
@@ -1235,7 +1249,6 @@ class SevenZipFS(VFS):
                 continue
             seen.add(key)
             entries[name] = entry
-            ensure_dir_chain(d)
             perm = stat.S_IMODE(entry.unix_mode) if entry.unix_mode else None
             dirs.setdefault(d, []).append(
                 VFile(
@@ -1253,22 +1266,29 @@ class SevenZipFS(VFS):
                     mod_time=entry.mtime,
                     mode=perm,
                     executable=bool(perm and perm & 0o111),
+                    link_target=entry.link_target or "",
                 )
             )
+        for name in entries:
+            ensure_dir_chain(os.path.dirname(name))
         new_fs._entries = entries
         new_fs._order = order
 
         links = {
             path
             for path, entry in entries.items()
-            if entry.is_symlink and not entry.encrypted
+            if entry.is_symlink
+            and entry.link_target is None
+            and not entry.encrypted
         }
         targets: dict[str, io.BytesIO] = {}
         if links:
             try:
                 targets = new_fs.read_files(links)
             except OSError as e:
-                log.warning("7z: cannot read symlink targets: %s", e)
+                log.warning(
+                    "%s: cannot read symlink targets: %s", self.archive_format, e
+                )
         for d, files in dirs.items():
             for vf in files:
                 path = f"{d}/{vf.name}" if d else vf.name
@@ -1280,7 +1300,7 @@ class SevenZipFS(VFS):
 
     def read_dir(self, path: str) -> list[VFile]:
         if self.dirs is None:
-            raise OSError("7z not opened")
+            raise OSError(f"{self.archive_format} not opened")
         if path not in self.dirs:
             raise OSError(f"directory not found in archive: {path}")
         return self.dirs[path]
@@ -1293,10 +1313,21 @@ class SevenZipFS(VFS):
             raise OSError(f"encrypted archive entry not supported: {path}")
         return entry
 
-    def read_file(self, path: str) -> io.IOBase:
+    def read_file(self, path: str) -> io.BytesIO:
         if path in self._batch_data:
             return io.BytesIO(self._batch_data[path].getvalue())
         entry = self._check_readable(path)
+        if entry.link_target is not None:
+            return io.BytesIO(os.fsencode(entry.link_target))
+        followed = {path}
+        while entry.data_path is not None:
+            target = os.path.normpath(entry.data_path.replace("\\", "/"))
+            if target in followed:
+                raise OSError(f"cyclic archive link: {path}")
+            followed.add(target)
+            entry = self._check_readable(target)
+            if entry.is_symlink:
+                raise OSError(f"invalid archive file link: {path}")
         data = self._run(
             ["e", "-so", "-spd", "-p", "--", self.archive_path, entry.path],
             f"read {path}",
@@ -1306,11 +1337,13 @@ class SevenZipFS(VFS):
         return io.BytesIO(data)
 
     def file_paths(self) -> list[str]:
-        """Regular (non-directory, non-symlink) file paths in the archive."""
+        """Regular file paths that 7-Zip can extract directly in a batch."""
         return [
             path
             for path, entry in self._entries.items()
-            if not entry.is_dir and not entry.is_symlink
+            if not entry.is_dir
+            and not entry.is_symlink
+            and entry.data_path is None
         ]
 
     def read_files(self, paths: set[str]) -> dict[str, io.BytesIO]:
@@ -1320,9 +1353,16 @@ class SevenZipFS(VFS):
         files back to back in archive order, so the stream is split by the
         sizes from the listing.
         """
-        wanted = {self._check_readable(p).path: p for p in paths}
+        wanted: dict[str, str] = {}
+        result: dict[str, io.BytesIO] = {}
+        for path in paths:
+            entry = self._check_readable(path)
+            if entry.link_target is not None or entry.data_path is not None:
+                result[path] = self.read_file(path)
+            else:
+                wanted[entry.path] = path
         if not wanted:
-            return {}
+            return result
         selected = [e for e in self._order if e.path in wanted and not e.is_dir]
         fd, list_file = tempfile.mkstemp(prefix="xc-7z-", suffix=".txt")
         try:
@@ -1349,7 +1389,6 @@ class SevenZipFS(VFS):
                 pass
         if len(data) != sum(e.size for e in selected):
             raise OSError("7-Zip returned unexpected data for tagged files")
-        result: dict[str, io.BytesIO] = {}
         pos = 0
         for entry in selected:
             chunk = data[pos : pos + entry.size]
@@ -1361,8 +1400,8 @@ class SevenZipFS(VFS):
         entry = self._entries.get(path)
         if entry is None:
             return FileMetadata()  # An implicit archive directory.
-        link_target = None
-        if entry.is_symlink:
+        link_target = entry.link_target
+        if entry.is_symlink and link_target is None:
             link_target = os.fsdecode(self.read_file(path).read())
         return FileMetadata(
             mode=stat.S_IMODE(entry.unix_mode) if entry.unix_mode else None,
@@ -1371,10 +1410,12 @@ class SevenZipFS(VFS):
         )
 
     def write_file(self, path: str, data: io.IOBase) -> None:
-        raise OSError("writing to 7z archives not supported")
+        raise OSError(f"writing to {self.archive_format} archives not supported")
 
     def mkdir_all(self, path: str) -> None:
-        raise OSError("creating directories in 7z archives not supported")
+        raise OSError(
+            f"creating directories in {self.archive_format} archives not supported"
+        )
 
     def leave(self) -> None:
         self.dirs = None
@@ -1382,6 +1423,33 @@ class SevenZipFS(VFS):
         self._entries = {}
         self._order = []
         self._batch_data = {}
+
+
+class RarFS(SevenZipFS):
+    label = "RAR"
+    archive_format = "RAR"
+
+    def probe(self, header: bytes, filename: str) -> bool:
+        return filename.lower().endswith(".rar") or header.startswith(RAR_MAGIC)
+
+    def enter(self, header: bytes, filename: str, cwd: str = "") -> VFS:
+        for directory in dict.fromkeys(os.get_exec_path()):
+            for name in ("7zz", "7z"):
+                program = shutil.which(name, path=directory or os.curdir)
+                if program is None:
+                    continue
+                try:
+                    info = subprocess.run(
+                        [program, "i"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                    )
+                except OSError:
+                    continue
+                # The Rar handler can list archives without the Rar3 codec.
+                if info.returncode == 0 and b"Rar3" in info.stdout.split():
+                    return self._open(filename, program)
+        raise OSError("RAR archives require 7-Zip with RAR codecs (7zz or 7z)")
 
 
 class CompressedFS(VFS):
@@ -4321,6 +4389,7 @@ EXT_COLORS: dict[str, int] = {
     ".tbz2": CP_EXT_ARCHIVE,
     ".txz": CP_EXT_ARCHIVE,
     ".zip": CP_EXT_ARCHIVE,
+    ".rar": CP_EXT_ARCHIVE,
     ".gz": CP_EXT_ARCHIVE,
     ".bz2": CP_EXT_ARCHIVE,
     ".xz": CP_EXT_ARCHIVE,
@@ -4464,6 +4533,7 @@ class App:
         local_fs = LocalFS()
         probes: list[VFS] = [
             JBaseFS(),
+            RarFS(),
             TarFS(),
             ZipFS(),
             SevenZipFS(),
@@ -5327,7 +5397,7 @@ class App:
         src_panel = self.panels[self.active]
         dst_panel = self.panels[1 - self.active]
         src_fs = src_panel.fs
-        # Prefetch regular TAR/7z members in one pass, but use the same copy
+        # Prefetch regular TAR/7z/RAR members in one pass, then use the same copy
         # and metadata path as individual files (including links/directories).
         batched = isinstance(src_fs, (TarFS, SevenZipFS))
         if batched and len(names) > 1:

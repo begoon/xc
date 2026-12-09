@@ -145,7 +145,7 @@ Local moves use a filesystem rename when possible, preserving the original
 inode and its attributes. Cross-filesystem moves and directory merges use the
 metadata-preserving copy path, then delete only fully copied sources.
 
-TAR, 7z and Unix ZIP extraction preserves stored modes, modification times, and
+TAR, 7z, RAR and Unix ZIP extraction preserves stored modes, modification times, and
 symbolic links, for both individual and tagged entries. Archive ownership,
 ACLs, and extended attributes are not restored. Plain compressed files inherit
 the compressed file's permissions; gzip uses its stored timestamp when present.
@@ -375,6 +375,7 @@ Entering certain files opens them as virtual directories:
 | `.tar.Z`, `.taz`                                  | TAR     | Browse UNIX-compressed tar archives (needs `gzip`) |
 | `.zip`                                            | ZIP     | Browse zip archives                     |
 | `.7z`                                             | 7Z      | Browse 7z archives (needs 7-Zip)        |
+| `.rar`                                            | RAR     | Browse RAR archives (needs 7-Zip with RAR codecs) |
 | `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp` | ZIP     | Browse Office documents as zip archives |
 | `.gz`, `.bz2`, `.xz`, `.lzma`                     | \-      | View compressed single files            |
 | jBASE J3, J4, JP and JR files (any name)          | (type)  | Browse jBASE hashed files (read-only)   |
@@ -385,7 +386,23 @@ Entering certain files opens them as virtual directories:
 | `.dropbox`                                        | Dropbox | Browse Dropbox via its API              |
 | `.ssh`                                            | SSH     | Browse remote servers over SSH          |
 
-Office documents (`.docx`, `.xlsx`, `.pptx` and OpenDocument `.odt`, `.ods`, `.odp`) are ZIP containers: `Enter` opens them like a zip archive to browse their XML, media and other parts (only if the file really is a ZIP; encrypted Office files are not). 7z archives are read through the 7-Zip command line program (`7zz`, `7z` or `7za` on `PATH`, e.g. `brew install sevenzip` or `apt install 7zip`); without it `.7z` files fall through to the associations. Password-protected 7z archives are not supported. Archives (tar, zip, 7z, Office, `.gz`/`.bz2`/`.xz`) inside a remote such as Google Drive, Dropbox or SSH can be entered too: xc downloads a temporary copy, which is deleted when you leave the archive or exit xc.
+Office documents (`.docx`, `.xlsx`, `.pptx` and OpenDocument `.odt`, `.ods`, `.odp`) are ZIP containers: `Enter` opens them like a zip archive to browse their XML, media and other parts (only if the file really is a ZIP; encrypted Office files are not). 7z archives are read through the 7-Zip command line program (`7zz`, `7z` or `7za` on `PATH`, e.g. `brew install sevenzip` or `apt install 7zip`); without it `.7z` files fall through to the associations.
+
+Press `Enter` on a RAR archive to browse it and use the normal copy commands
+to extract files. RAR browsing requires `7zz` or `7z` on `PATH` with the RAR
+codecs. Password-protected 7z and RAR archives are unsupported.
+
+Homebrew's 7-Zip build can list RAR archives. Homebrew omits the decompression
+code because the unRAR license restricts using that code to recreate the RAR
+compression algorithm. The official 7-Zip command-line build includes the
+decoders under that license. [Homebrew build recipe](https://github.com/Homebrew/homebrew-core/blob/main/Formula/s/sevenzip.rb) · [7-Zip license](https://github.com/ip7z/7zip/blob/main/DOC/License.txt#L647)
+
+On macOS, unpack the official console download and install its `7zz` as
+`~/bin/7z` if `~/bin` is on your `PATH`. `xc` looks for a build with the RAR
+codecs even when Homebrew's build comes first on `PATH`.
+[Official 7-Zip downloads](https://www.7-zip.org/download.html)
+
+Archives (tar, zip, 7z, RAR, Office, `.gz`/`.bz2`/`.xz`) inside another archive or a remote such as Google Drive, Dropbox or SSH can be entered too. xc makes a temporary copy and deletes it when you leave the archive or exit xc.
 
 jBASE hashed files (J3, J4, JP and JR, as TAFC writes them) are recognised by their content, not their name. `Enter` shows each record as a directory named by its key. Inside are its attributes, numbered from 1: an attribute with several values is a directory of values, and a value with several subvalues is a directory of subvalues. Numbers are zero padded so that they sort in order. In key names `/`, `%` and control characters are shown as `%XX`. The view is read-only, and works for files on the local disk only.
 

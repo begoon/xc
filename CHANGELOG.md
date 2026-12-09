@@ -6,6 +6,13 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.51] - 2026-12-09
+
+### Added
+
+- Browse RAR and RAR5 archives and copy files out, including from remotes and
+  nested archives. Requires a 7-Zip build with RAR codecs.
+
 ## [0.2.50] - 2026-12-04
 
 ### Fixed
@@ -321,7 +328,8 @@ accurately.
 - Install script issues.
 - Miscellaneous small fixes.
 
-[Unreleased]: https://github.com/begoon/xc/compare/v0.2.50...HEAD
+[Unreleased]: https://github.com/begoon/xc/compare/v0.2.51...HEAD
+[0.2.51]: https://github.com/begoon/xc/compare/v0.2.50...v0.2.51
 [0.2.50]: https://github.com/begoon/xc/compare/v0.2.49...v0.2.50
 [0.2.49]: https://github.com/begoon/xc/compare/v0.2.48...v0.2.49
 [0.2.48]: https://github.com/begoon/xc/compare/v0.2.47...v0.2.48
