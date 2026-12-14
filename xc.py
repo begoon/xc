@@ -35,6 +35,7 @@ import tempfile
 import termios
 import time
 import tty
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -220,24 +221,75 @@ def format_size(size: int) -> str:
     return f"{size / (1024 * 1024 * 1024):.1f}G"
 
 
+def char_width(ch: str) -> int:
+    """Terminal cells taken by one code point: 0 for combining marks
+    (macOS file names are NFD: \u0439 is \u0438 + U+0306), 2 for wide."""
+    if unicodedata.combining(ch) or unicodedata.category(ch) in (
+        "Mn",
+        "Me",
+        "Cf",
+    ):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def text_width(s: str) -> int:
+    if s.isascii():
+        return len(s)
+    return sum(char_width(ch) for ch in s)
+
+
+def take_width(s: str, width: int) -> str:
+    """Longest prefix of s that fits in width cells (keeps trailing marks)."""
+    if s.isascii():
+        return s[: max(width, 0)]
+    used = 0
+    for i, ch in enumerate(s):
+        w = char_width(ch)
+        if used + w > width:
+            return s[:i]
+        used += w
+    return s
+
+
+def take_width_end(s: str, width: int) -> str:
+    """Longest suffix of s that fits in width cells."""
+    if s.isascii():
+        return s[len(s) - max(width, 0) :]
+    used = 0
+    i = len(s)
+    while i > 0:
+        w = char_width(s[i - 1])
+        if used + w > width:
+            break
+        used += w
+        i -= 1
+    # do not start with a combining mark separated from its base
+    while i < len(s) and char_width(s[i]) == 0:
+        i += 1
+    return s[i:]
+
+
 def shorten_name(s: str, width: int) -> str:
-    """Shorten to width: beginning~.ext or beginning~last3 if no ext."""
-    if len(s) <= width:
+    """Shorten to width cells: beginning~.ext or beginning~last3 if no ext."""
+    if text_width(s) <= width:
         return s
     if width <= 4:
-        return s[:width]
+        return take_width(s, width)
     _, ext = os.path.splitext(s.rstrip("/"))
     trail = "/" if s.endswith("/") else ""
-    suffix = (ext + trail) if ext else s[-3:]
-    if 1 + 1 + len(suffix) > width:
-        return s[: width - 1] + "~"
-    avail = width - 1 - len(suffix)
-    return s[:avail] + "~" + suffix
+    suffix = (ext + trail) if ext else take_width_end(s, 3)
+    if 1 + 1 + text_width(suffix) > width:
+        return take_width(s, width - 1) + "~"
+    avail = width - 1 - text_width(suffix)
+    return take_width(s, avail) + "~" + suffix
 
 
 def pad_or_truncate(s: str, width: int) -> str:
     s = shorten_name(s, width)
-    return s + " " * (width - len(s))
+    return s + " " * (width - text_width(s))
 
 
 def render_file(f: VFile, width: int, dir_size: int = -1) -> str:
@@ -280,12 +332,12 @@ def render_grep_result(f: VFile, width: int) -> str:
     name = f.name
     if f.is_dir():
         name += "/"
-    if len(name) > width:
+    if text_width(name) > width:
         if width > 3:
-            name = "..." + name[-(width - 3) :]
+            name = "..." + take_width_end(name, width - 3)
         else:
-            name = name[-width:]
-    return name + " " * max(0, width - len(name))
+            name = take_width_end(name, width)
+    return name + " " * max(0, width - text_width(name))
 
 
 def sort_files(files: list[VFile]) -> list[VFile]:
@@ -1287,7 +1339,9 @@ class SevenZipFS(VFS):
                 targets = new_fs.read_files(links)
             except OSError as e:
                 log.warning(
-                    "%s: cannot read symlink targets: %s", self.archive_format, e
+                    "%s: cannot read symlink targets: %s",
+                    self.archive_format,
+                    e,
                 )
         for d, files in dirs.items():
             for vf in files:
@@ -1410,7 +1464,9 @@ class SevenZipFS(VFS):
         )
 
     def write_file(self, path: str, data: io.IOBase) -> None:
-        raise OSError(f"writing to {self.archive_format} archives not supported")
+        raise OSError(
+            f"writing to {self.archive_format} archives not supported"
+        )
 
     def mkdir_all(self, path: str) -> None:
         raise OSError(
@@ -5933,7 +5989,7 @@ class App:
         max_len = w - x
         if max_len <= 0:
             return
-        s = s[:max_len]
+        s = take_width(s, max_len)
         try:
             self.scr.addstr(y, x, s, attr)
         except curses.error:
@@ -5942,14 +5998,8 @@ class App:
     def draw_string(
         self, x: int, y: int, s: str, max_w: int, attr: int
     ) -> None:
-        runes = list(s)
-        out = []
-        for i in range(max_w):
-            if i < len(runes):
-                out.append(runes[i])
-            else:
-                out.append(" ")
-        self.safe_addstr(y, x, "".join(out), attr)
+        s = take_width(s, max_w)
+        self.safe_addstr(y, x, s + " " * (max_w - text_width(s)), attr)
 
     def set_cell(self, x: int, y: int, ch: int | str, attr: int) -> None:
         h, w = self.scr.getmaxyx()

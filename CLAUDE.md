@@ -114,6 +114,7 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 
 - `shorten_name()` truncates long names as `beginning~.ext` (or `beginning~last3` if no extension)
 - Used by `pad_or_truncate()` in panel file rows and by `draw_status_line()` for the file name
+- Widths are terminal cells, not code points: `char_width()`/`text_width()` count combining marks as 0 (macOS names are NFD, e.g. `й` = `и` + U+0306) and East Asian wide chars as 2; `take_width()`/`take_width_end()` cut by cells. `draw_string`, `safe_addstr` and `render_grep_result` use them too
 
 ### Dimmed files
 

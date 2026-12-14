@@ -6,6 +6,12 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Pad and truncate file names by terminal cells, so names with combining
+  marks (macOS stores `й` and `ё` decomposed) or wide characters fill the
+  whole row.
+
 ## [0.2.51] - 2026-12-09
 
 ### Added
