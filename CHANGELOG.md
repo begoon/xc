@@ -6,6 +6,8 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.52] - 2026-12-14
+
 ### Fixed
 
 - Pad and truncate file names by terminal cells, so names with combining
@@ -334,7 +336,8 @@ accurately.
 - Install script issues.
 - Miscellaneous small fixes.
 
-[Unreleased]: https://github.com/begoon/xc/compare/v0.2.51...HEAD
+[Unreleased]: https://github.com/begoon/xc/compare/v0.2.52...HEAD
+[0.2.52]: https://github.com/begoon/xc/compare/v0.2.51...v0.2.52
 [0.2.51]: https://github.com/begoon/xc/compare/v0.2.50...v0.2.51
 [0.2.50]: https://github.com/begoon/xc/compare/v0.2.49...v0.2.50
 [0.2.49]: https://github.com/begoon/xc/compare/v0.2.48...v0.2.49
