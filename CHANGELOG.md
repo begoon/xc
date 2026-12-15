@@ -6,6 +6,8 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.53] - 2026-12-15
+
 ### Changed
 
 - Dropbox: identify the logged-in account by `account_id` (logged at
