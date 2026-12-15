@@ -2462,6 +2462,26 @@ class OAuthSession:
 # disk: they are gone when they expire or xc exits.
 OAUTH_SESSIONS: dict[str, OAuthSession] = {}
 
+# Dropbox account_id each "dropbox:account" label first logged in as, for the
+# life of the process. Survives token expiry so a re-login in the browser as a
+# different Dropbox account (several can share one email) is caught; cleared
+# by an explicit logout.
+OAUTH_ACCOUNT_IDS: dict[str, str] = {}
+
+
+def oauth_pin_account(key: str, account_id: str) -> None:
+    """Bind *key* (``kind:account``) to a provider account id.
+
+    Raises OSError if the label is already bound to a different account.
+    """
+    pinned = OAUTH_ACCOUNT_IDS.setdefault(key, account_id)
+    if pinned != account_id:
+        raise OSError(
+            f"{key}: logged in as a different account ({account_id}) "
+            f"than before ({pinned}); log out from the remotes menu or "
+            f"use another account= name"
+        )
+
 
 def oauth_session(kind: str, account: str, client_id: str):
     """Return the live session for kind:account, dropping a stale one."""
@@ -3214,6 +3234,13 @@ class DropboxFS(VFS):
                     raise
                 log.info("dropbox token rejected account=%s", account)
                 session = None
+
+        log.info("dropbox account=%s account_id=%s", account, acc.account_id)
+        try:
+            oauth_pin_account(session.key, acc.account_id)
+        except OSError:
+            oauth_logout(session.key)
+            raise
 
         if team:
             ns = acc.root_info.root_namespace_id
@@ -5685,6 +5712,8 @@ class App:
 
     def action_oauth_logout(self, key: str) -> None:
         msg = oauth_logout(key)
+        if OAUTH_ACCOUNT_IDS.pop(key, None) and msg.endswith("not logged in"):
+            msg = f"{key}: logged out"
         for p in self.panels:
             p.leave_session(key)
         self.set_error(msg)
@@ -5716,7 +5745,7 @@ class App:
                     lambda p=path: self.panels[self.active].enter_remote(p),
                 )
             )
-        # Logout entries for remotes with a live OAuth login.
+        # Logout entries for remotes with an OAuth login (or a pinned account).
         logins: list[str] = []
         for name in files:
             kind = name.rsplit(".", 1)[-1]
@@ -5727,7 +5756,9 @@ class App:
             except OSError:
                 continue
             k = f"{kind}:{account}"
-            if k not in logins and k in OAUTH_SESSIONS:
+            if k not in logins and (
+                k in OAUTH_SESSIONS or k in OAUTH_ACCOUNT_IDS
+            ):
                 logins.append(k)
         for k in logins:
             i = len(items)

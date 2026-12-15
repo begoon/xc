@@ -59,6 +59,7 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 - `oauth_session()` reuses a live session (dropping/revoking one that expired or has a different client id); `_MainScreen` wraps the browser login on the plain terminal (`curses.endwin()`), then restores curses
 - `DropboxFS._client()` / `GDriveFS._client()` raise "login expired; re-open the remote" once `session.live()` is false
 - `oauth_logout(key)` revokes and forgets; `App.action_oauth_logout` also calls `Panel.leave_session(key)` on both panels to unwind back to the local FS; the `r` remotes menu adds `logout <kind>:<account>` for each live session
+- Dropbox accounts are identified by `account_id`, never email (several accounts can share one email). `DropboxFS.enter` logs it and `oauth_pin_account()` binds the `dropbox:<account>` label to it in `OAUTH_ACCOUNT_IDS` for the life of the process (survives token expiry, in memory only); a later login as a different `account_id` is logged out and refused. `App.action_oauth_logout` clears the binding, and the `r` menu also offers `logout` for labels that are only bound
 - `entry()` calls `oauth_logout_all()` in `finally` (revoke on exit, 5s timeout per call)
 - `display_path()` appends `session.time_left()` to the label (`Dropbox 3h42m`); `App.run` uses a 30s `getch` timeout while any session is live
 

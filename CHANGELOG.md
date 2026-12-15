@@ -6,6 +6,13 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Dropbox: identify the logged-in account by `account_id` (logged at
+  login). A remote's label stays bound to the first account it logged in as
+  for the session, so a re-login as a different Dropbox account (several can
+  share one email) is refused until you log out from the remotes menu.
+
 ## [0.2.52] - 2026-12-14
 
 ### Fixed
