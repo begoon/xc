@@ -113,6 +113,7 @@ On first launch, the active panel opens in the current working directory and the
 | `Tab`               | Switch active panel                          |
 | `=`                 | Open active directory in other panel         |
 | `h` / `l`           | Activate left / right panel                  |
+| `T`                 | Toggle color theme (`borland` / `classic`)   |
 | `q`                 | Quit                                         |
 
 ### File operations (`x`)

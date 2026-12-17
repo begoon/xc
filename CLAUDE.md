@@ -124,8 +124,10 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 
 ### Color pairs
 
-- Color constants: `CP_DEF`, `CP_CURSOR`, `CP_TAGGED`, `CP_BORDER`, `CP_STATUS`, `CP_CMDLINE`, `CP_ERR`, `CP_MENU`, `CP_MENUSEL`, `CP_DIR`, `CP_DIM`
-- Initialized in `init_colors()`
+- Color constants: `CP_DEF`, `CP_CURSOR`, `CP_TAGGED`, `CP_BORDER`, `CP_STATUS`, `CP_CMDLINE`, `CP_ERR`, `CP_MENU`, `CP_MENUSEL`, `CP_DIR`, `CP_DIM`, plus `CP_FRAME` (modal frame/title), `CP_INPUT` (dialog fields), `CP_BUTTON`/`CP_BUTTONSEL` (dialog buttons)
+- Initialized in `init_colors(theme)` from a per-theme pair table. `THEMES = ("borland", "classic")`: `borland` is Turbo Vision style (yellow on blue panels, light gray dialogs/menus, green buttons) and loads `EGA_PALETTE`/`EGA_BRIGHT` when `can_change_color()`; `classic` is the original cyan-on-blue look
+- `EGA_PALETTE` is keyed by curses (ANSI) color numbers (1 = red, 4 = blue), not the DOS attribute order
+- `pick_theme()`: `XC_THEME` env, then `theme` in `~/.xc/xc.json`, then `borland`; `T` (`App.action_toggle_theme`) cycles themes at runtime
 
 ### Processes modal (`p`)
 

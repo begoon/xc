@@ -113,6 +113,7 @@ class AppState:
     # Per panel: name of the file under the cursor and the scroll offset.
     cursors: list[str] = field(default_factory=lambda: ["", ""])
     offsets: list[int] = field(default_factory=lambda: [0, 0])
+    theme: str = ""
 
 
 def load_state() -> AppState | None:
@@ -131,6 +132,8 @@ def load_state() -> AppState | None:
             if len(legacy) > 1 and legacy[1]:
                 st.input_history["copy.dst"] = legacy[1]
         st.cmd_history = data.get("cmd_history", [])
+        theme = data.get("theme", "")
+        st.theme = theme if theme in THEMES else ""
         cursors = data.get("cursors", [])
         offsets = data.get("offsets", [])
         for side in (0, 1):
@@ -155,6 +158,7 @@ def save_state(st: AppState) -> None:
                     "cmd_history": st.cmd_history,
                     "cursors": st.cursors,
                     "offsets": st.offsets,
+                    "theme": st.theme,
                 },
                 indent=2,
             )
@@ -4448,6 +4452,10 @@ CP_EXT_ARCHIVE = 19
 CP_EXT_ENV = 20
 CP_DLG_RED = 21
 CP_SHADOW = 22
+CP_FRAME = 23
+CP_INPUT = 24
+CP_BUTTON = 25
+CP_BUTTONSEL = 26
 
 EXT_COLORS: dict[str, int] = {
     ".jpg": CP_EXT_IMAGE,
@@ -4495,33 +4503,115 @@ def is_dimmed(name: str) -> bool:
     return name.startswith(".") or name in DIMMED_NAMES
 
 
-def init_colors() -> None:
+THEMES = ("borland", "classic")
+
+# EGA palette (curses 0-1000 scale) used by the borland theme when the
+# terminal can redefine colors: blue/cyan/gray as in the DOS text mode.
+EGA_PALETTE = {
+    curses.COLOR_BLACK: (0, 0, 0),
+    curses.COLOR_RED: (667, 0, 0),
+    curses.COLOR_GREEN: (0, 667, 0),
+    curses.COLOR_YELLOW: (667, 333, 0),
+    curses.COLOR_BLUE: (0, 0, 667),
+    curses.COLOR_MAGENTA: (667, 0, 667),
+    curses.COLOR_CYAN: (0, 667, 667),
+    curses.COLOR_WHITE: (667, 667, 667),
+}
+EGA_BRIGHT = {
+    curses.COLOR_BLACK: (333, 333, 333),
+    curses.COLOR_RED: (1000, 333, 333),
+    curses.COLOR_GREEN: (333, 1000, 333),
+    curses.COLOR_YELLOW: (1000, 1000, 333),
+    curses.COLOR_BLUE: (333, 333, 1000),
+    curses.COLOR_MAGENTA: (1000, 333, 1000),
+    curses.COLOR_CYAN: (333, 1000, 1000),
+    curses.COLOR_WHITE: (1000, 1000, 1000),
+}
+
+
+def _bright(c: int) -> int:
+    """Bright variant of a base color, or the base color on 8-color terminals."""
+    return c + 8 if curses.COLORS >= 16 else c
+
+
+def init_colors(theme: str = "classic") -> None:
     curses.start_color()
     curses.use_default_colors()
-    if curses.can_change_color():
-        curses.init_color(curses.COLOR_BLUE, 0, 0, 500)
-    curses.init_pair(CP_DEF, curses.COLOR_CYAN, curses.COLOR_BLUE)
-    curses.init_pair(CP_CURSOR, curses.COLOR_BLACK, curses.COLOR_CYAN)
-    curses.init_pair(CP_TAGGED, curses.COLOR_YELLOW, curses.COLOR_BLUE)
-    curses.init_pair(CP_BORDER, curses.COLOR_CYAN, curses.COLOR_BLUE)
-    curses.init_pair(CP_STATUS, curses.COLOR_BLACK, curses.COLOR_CYAN)
-    curses.init_pair(CP_CMDLINE, curses.COLOR_WHITE, curses.COLOR_BLACK)
-    curses.init_pair(CP_ERR, curses.COLOR_YELLOW, curses.COLOR_RED)
-    curses.init_pair(CP_MENU, curses.COLOR_WHITE, curses.COLOR_BLACK)
-    curses.init_pair(CP_MENUSEL, curses.COLOR_BLACK, curses.COLOR_CYAN)
-    curses.init_pair(CP_DIR, curses.COLOR_WHITE, curses.COLOR_BLUE)
-    curses.init_pair(CP_DIM, curses.COLOR_CYAN, curses.COLOR_BLUE)
-    curses.init_pair(CP_EXT_IMAGE, curses.COLOR_MAGENTA, curses.COLOR_BLUE)
-    curses.init_pair(CP_EXT_JS, curses.COLOR_YELLOW, curses.COLOR_BLUE)
-    curses.init_pair(CP_EXT_MD, curses.COLOR_WHITE, curses.COLOR_BLUE)
-    curses.init_pair(CP_EXT_GO, curses.COLOR_GREEN, curses.COLOR_BLUE)
-    curses.init_pair(CP_EXT_PY, curses.COLOR_GREEN, curses.COLOR_BLUE)
-    curses.init_pair(CP_EXT_JSON, curses.COLOR_RED, curses.COLOR_BLUE)
-    curses.init_pair(CP_EXT_REMOTE, curses.COLOR_WHITE, curses.COLOR_BLUE)
-    curses.init_pair(CP_EXT_ARCHIVE, curses.COLOR_RED, curses.COLOR_BLUE)
-    curses.init_pair(CP_EXT_ENV, curses.COLOR_YELLOW, curses.COLOR_BLUE)
-    curses.init_pair(CP_DLG_RED, curses.COLOR_WHITE, curses.COLOR_RED)
-    curses.init_pair(CP_SHADOW, curses.COLOR_BLACK, curses.COLOR_BLACK)
+    k = curses
+    if theme == "borland":
+        if curses.can_change_color() and curses.COLORS >= 16:
+            # Keyed by curses (ANSI) numbers: 1 is red and 4 is blue, unlike
+            # the DOS/EGA attribute order.
+            for n, rgb in EGA_PALETTE.items():
+                curses.init_color(n, *rgb)
+                curses.init_color(n + 8, *EGA_BRIGHT[n])
+        yellow = _bright(k.COLOR_YELLOW)
+        white = _bright(k.COLOR_WHITE)
+        gray = k.COLOR_WHITE
+        dark = _bright(k.COLOR_BLACK)
+        blue = k.COLOR_BLUE
+        pairs = {
+            CP_DEF: (yellow, blue),
+            CP_CURSOR: (k.COLOR_BLACK, k.COLOR_CYAN),
+            CP_TAGGED: (_bright(k.COLOR_CYAN), blue),
+            CP_BORDER: (white, blue),
+            CP_STATUS: (k.COLOR_BLACK, gray),
+            CP_CMDLINE: (gray, k.COLOR_BLACK),
+            CP_ERR: (yellow, k.COLOR_RED),
+            CP_MENU: (k.COLOR_BLACK, gray),
+            CP_MENUSEL: (k.COLOR_BLACK, k.COLOR_GREEN),
+            CP_DIR: (white, blue),
+            CP_DIM: (k.COLOR_CYAN, blue),
+            CP_EXT_IMAGE: (_bright(k.COLOR_MAGENTA), blue),
+            CP_EXT_JS: (k.COLOR_YELLOW, blue),
+            CP_EXT_MD: (gray, blue),
+            CP_EXT_GO: (_bright(k.COLOR_GREEN), blue),
+            CP_EXT_PY: (_bright(k.COLOR_GREEN), blue),
+            CP_EXT_JSON: (_bright(k.COLOR_RED), blue),
+            CP_EXT_REMOTE: (gray, blue),
+            CP_EXT_ARCHIVE: (_bright(k.COLOR_RED), blue),
+            CP_EXT_ENV: (k.COLOR_YELLOW, blue),
+            CP_DLG_RED: (white, k.COLOR_RED),
+            CP_SHADOW: (dark, k.COLOR_BLACK),
+            CP_FRAME: (white, gray),
+            CP_INPUT: (white, blue),
+            CP_BUTTON: (k.COLOR_BLACK, k.COLOR_GREEN),
+            CP_BUTTONSEL: (white, k.COLOR_GREEN),
+        }
+    else:
+        if curses.can_change_color():
+            curses.init_color(curses.COLOR_BLUE, 0, 0, 500)
+        blue = k.COLOR_BLUE
+        pairs = {
+            CP_DEF: (k.COLOR_CYAN, blue),
+            CP_CURSOR: (k.COLOR_BLACK, k.COLOR_CYAN),
+            CP_TAGGED: (k.COLOR_YELLOW, blue),
+            CP_BORDER: (k.COLOR_CYAN, blue),
+            CP_STATUS: (k.COLOR_BLACK, k.COLOR_CYAN),
+            CP_CMDLINE: (k.COLOR_WHITE, k.COLOR_BLACK),
+            CP_ERR: (k.COLOR_YELLOW, k.COLOR_RED),
+            CP_MENU: (k.COLOR_WHITE, k.COLOR_BLACK),
+            CP_MENUSEL: (k.COLOR_BLACK, k.COLOR_CYAN),
+            CP_DIR: (k.COLOR_WHITE, blue),
+            CP_DIM: (k.COLOR_CYAN, blue),
+            CP_EXT_IMAGE: (k.COLOR_MAGENTA, blue),
+            CP_EXT_JS: (k.COLOR_YELLOW, blue),
+            CP_EXT_MD: (k.COLOR_WHITE, blue),
+            CP_EXT_GO: (k.COLOR_GREEN, blue),
+            CP_EXT_PY: (k.COLOR_GREEN, blue),
+            CP_EXT_JSON: (k.COLOR_RED, blue),
+            CP_EXT_REMOTE: (k.COLOR_WHITE, blue),
+            CP_EXT_ARCHIVE: (k.COLOR_RED, blue),
+            CP_EXT_ENV: (k.COLOR_YELLOW, blue),
+            CP_DLG_RED: (k.COLOR_WHITE, k.COLOR_RED),
+            CP_SHADOW: (k.COLOR_BLACK, k.COLOR_BLACK),
+            CP_FRAME: (k.COLOR_WHITE, k.COLOR_BLACK),
+            CP_INPUT: (k.COLOR_BLACK, k.COLOR_CYAN),
+            CP_BUTTON: (k.COLOR_WHITE, k.COLOR_BLACK),
+            CP_BUTTONSEL: (k.COLOR_BLACK, k.COLOR_WHITE),
+        }
+    for pair, (fg, bg) in pairs.items():
+        curses.init_pair(pair, fg, bg)
 
 
 # ---------------------------------------------------------------------------
@@ -4544,6 +4634,7 @@ class App:
         self.cmd_line: list[str] = []
         self.cmd_cursor = 0
         self.cmd_history: list[str] = []
+        self.theme = "classic"
         self.cmd_hist_mode = False
         self.cmd_hist_idx = -1
         self.cmd_hist_offset = 0
@@ -5015,8 +5106,16 @@ class App:
             cmd_history=self.cmd_history,
             cursors=[pl[1] for pl in places],
             offsets=[pl[2] for pl in places],
+            theme=self.theme,
         )
         save_state(st)
+
+    def action_toggle_theme(self) -> None:
+        i = THEMES.index(self.theme) if self.theme in THEMES else -1
+        self.theme = THEMES[(i + 1) % len(THEMES)]
+        init_colors(self.theme)
+        self.scr.clear()
+        self.set_error(f"theme: {self.theme}")
 
     # -- Macro expansion --
 
@@ -6409,6 +6508,7 @@ class App:
                 "  p             processes",
                 "  o             PATH viewer",
                 "  k             env variables",
+                "  T             toggle color theme",
                 "",
                 "Other",
                 "  ESC ESC       show main screen",
@@ -6429,8 +6529,8 @@ class App:
         x0 = (w - box_w) // 2
         y0 = (h - box_h) // 2
         attr = curses.color_pair(CP_MENU)
-        attr_title = curses.color_pair(CP_MENU) | curses.A_BOLD
-        attr_border = curses.color_pair(CP_MENU)
+        attr_title = curses.color_pair(CP_FRAME) | curses.A_BOLD
+        attr_border = curses.color_pair(CP_FRAME)
         # fill background
         for dy in range(box_h):
             self.draw_string(x0, y0 + dy, "", box_w, attr)
@@ -6500,9 +6600,9 @@ class App:
         x0 = (w - box_w) // 2
         y0 = (h - box_h) // 2
         attr = curses.color_pair(CP_MENU)
-        attr_title = curses.color_pair(CP_MENU) | curses.A_BOLD
+        attr_title = curses.color_pair(CP_FRAME) | curses.A_BOLD
         attr_sel = curses.color_pair(CP_MENUSEL)
-        attr_border = curses.color_pair(CP_MENU)
+        attr_border = curses.color_pair(CP_FRAME)
 
         # fill background
         for dy in range(box_h):
@@ -6914,8 +7014,10 @@ class App:
     ) -> None:
         if attr is None:
             attr = curses.color_pair(CP_MENU)
-        attr_title = attr | curses.A_BOLD
         attr_border = attr
+        if attr == curses.color_pair(CP_MENU):
+            attr_border = curses.color_pair(CP_FRAME)
+        attr_title = attr_border | curses.A_BOLD
         for dy in range(box_h):
             self.draw_string(x0, y0 + dy, "", box_w, attr)
         self.set_cell(x0, y0, curses.ACS_ULCORNER, attr_border)
@@ -6986,7 +7088,12 @@ class App:
 
         base = CP_DLG_RED if self.dlg_danger else CP_MENU
         attr = curses.color_pair(base)
-        attr_field = curses.color_pair(CP_STATUS)
+        attr_field = curses.color_pair(CP_INPUT)
+        if self.dlg_danger:
+            attr_btn, attr_btn_sel = attr, attr | curses.A_REVERSE
+        else:
+            attr_btn = curses.color_pair(CP_BUTTON)
+            attr_btn_sel = curses.color_pair(CP_BUTTONSEL) | curses.A_BOLD
 
         self._draw_shadow(x0, y0, box_w, box_h)
         self._draw_box(x0, y0, box_w, box_h, title_disp, attr)
@@ -7029,7 +7136,7 @@ class App:
         by = row_y + btn_r
         for bi, t in enumerate(btn_texts):
             focused = self.dlg_focus == nf + bi
-            battr = (attr | curses.A_REVERSE) if focused else attr
+            battr = attr_btn_sel if focused else attr_btn
             self.draw_string(bx, by, t, len(t), battr)
             bx += len(t) + 2
 
@@ -7284,7 +7391,7 @@ class App:
         self._draw_box(x0, y0, box_w, box_h, " Environment ")
 
         attr = curses.color_pair(CP_MENU)
-        attr_title = curses.color_pair(CP_MENU) | curses.A_BOLD
+        attr_title = curses.color_pair(CP_FRAME) | curses.A_BOLD
         attr_sel = curses.color_pair(CP_MENUSEL)
 
         inner_x = x0 + 2
@@ -7902,14 +8009,25 @@ class App:
 # ---------------------------------------------------------------------------
 
 
+def pick_theme(saved: AppState | None) -> str:
+    """Theme from ``XC_THEME``, then the saved state, then the default."""
+    env = os.environ.get("XC_THEME", "").strip().lower()
+    if env in THEMES:
+        return env
+    if saved and saved.theme in THEMES:
+        return saved.theme
+    return THEMES[0]
+
+
 def main(stdscr: curses.window, dirs: list[str]) -> None:
-    init_colors()
+    saved = load_state()
+    theme = pick_theme(saved)
+    init_colors(theme)
     curses.curs_set(0)
 
     home = str(Path.home())
     cwd = os.getcwd() or home
 
-    saved = load_state()
     active = saved.active if saved and saved.active in (0, 1) else 0
     paths = [cwd, home] if active == 0 else [home, cwd]
     if saved:
@@ -7922,6 +8040,7 @@ def main(stdscr: curses.window, dirs: list[str]) -> None:
         paths[1 - active] = dirs[1]
 
     app = App(stdscr, paths[0], paths[1], saved)
+    app.theme = theme
 
     # Register menus
     app.add_menu(
@@ -8011,6 +8130,7 @@ def main(stdscr: curses.window, dirs: list[str]) -> None:
     app.add_keymap("o", lambda: app.action_path_viewer())
     app.add_keymap("k", lambda: app.action_env_viewer())
     app.add_keymap("=", lambda: app.action_sync_panels())
+    app.add_keymap("T", lambda: app.action_toggle_theme())
 
     app.run()
 

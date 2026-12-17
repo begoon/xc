@@ -6,6 +6,14 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Borland (Turbo Vision) color theme, now the default: yellow on blue
+  panels, light gray dialogs and menus with bright white frames, green
+  buttons and dark gray shadows. Press `T` to switch between `borland` and
+  the previous `classic` colors; the choice is saved in `~/.xc/xc.json`, and
+  `XC_THEME=borland|classic` overrides it.
+
 ## [0.2.53] - 2026-12-15
 
 ### Changed
