@@ -6,6 +6,8 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.54] - 2026-12-17
+
 ### Added
 
 - Borland (Turbo Vision) color theme, now the default: yellow on blue
