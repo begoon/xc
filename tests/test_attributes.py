@@ -513,6 +513,47 @@ class AttributeTests(unittest.TestCase):
         fs.write_symlink(str(self.dst / "link"), src.name)
         self.assertEqual(os.readlink(self.dst / "link"), src.name)
 
+    def ssh_fs(self, home):
+        """SSHFS whose remote commands run locally with cwd=home."""
+        fs = xc.SSHFS()
+
+        def run_bytes(command, *, timeout=60, stdin=None):
+            return subprocess.run(
+                ["/bin/sh", "-c", command],
+                check=True,
+                capture_output=True,
+                input=stdin,
+                cwd=home,
+            ).stdout
+
+        fs._run_bytes = run_bytes
+        fs._run = lambda command, timeout=30: run_bytes(command).decode()
+        return fs
+
+    def test_ssh_copy_into_directory_keeps_names(self):
+        home = self.root / "home"
+        (home / "work").mkdir(parents=True)
+        folder = self.src / "folder"
+        (folder / "sub").mkdir(parents=True)
+        (folder / "sub" / "child").write_bytes(b"child")
+        self.file("loose")
+        fs = self.ssh_fs(home)
+        for panel_path, dest, target in (
+            ("work", "work", home / "work"),
+            ("", "", home),
+            ("", "work", home / "work"),
+        ):
+            with self.subTest(panel_path=panel_path, dest=dest):
+                a = app(panel(self.fs, self.src), panel(fs, panel_path))
+                a._exec_copy_move(False, None, ["folder", "loose"], dest)
+                self.assertEqual(a.err_msg, "")
+                self.assertEqual(
+                    (target / "folder" / "sub" / "child").read_bytes(),
+                    b"child",
+                )
+                self.assertEqual((target / "loose").read_bytes(), b"payload")
+                self.assertFalse((target / "sub").exists())
+
     def test_cloud_reports_metadata_loss_and_retains_move_source(self):
         src = self.file(mode=0o600)
         cloud = xc.S3FS()

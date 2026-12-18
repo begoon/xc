@@ -4980,15 +4980,26 @@ class App:
                 mod_time=st.st_mtime,
             )
         parent, _, name = path.rpartition("/")
+        if not parent and path.startswith("/"):
+            parent = "/"
         key = (id(fs), parent)
         listing = self._ow_dir_cache.get(key)
         if listing is None:
             try:
-                listing = {f.name: f for f in fs.read_dir(parent or "/")}
+                # The root of a remote VFS is "", not "/".
+                listing = {f.name: f for f in fs.read_dir(parent)}
             except Exception:
                 listing = {}
             self._ow_dir_cache[key] = listing
         return listing.get(name)
+
+    def _vfs_is_dir(self, panel: "Panel", path: str) -> bool:
+        """True if path is an existing directory on a non-local panel's
+        VFS (its root, the panel's own directory, or a listed dir)."""
+        if path == "" or path == panel.path.rstrip("/"):
+            return True
+        f = self._vfs_stat(panel.fs, path)
+        return f is not None and f.is_dir()
 
     def _ask_overwrite(
         self,
@@ -5391,8 +5402,12 @@ class App:
                 dest = os.path.join(src_panel.path, dest)
         if dest.endswith("/"):
             dest += os.path.basename(src)
-        elif isinstance(dst_panel.fs, LocalFS) and os.path.isdir(dest):
-            dest = os.path.join(dest, os.path.basename(src))
+        elif isinstance(dst_panel.fs, LocalFS):
+            if os.path.isdir(dest):
+                dest = os.path.join(dest, os.path.basename(src))
+        elif self._vfs_is_dir(dst_panel, dest):
+            # Copy into an existing remote directory, keeping the name.
+            dest = vfs_join(dst_panel.fs, dest, os.path.basename(src))
         if isinstance(src_panel.fs, LocalFS) and isinstance(
             dst_panel.fs, LocalFS
         ):
