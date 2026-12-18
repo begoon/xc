@@ -172,7 +172,8 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 
 - Copy/move/rename check whether the target already exists before writing. If it does, a red blocking dialog shows the target name plus `new:` / `existing:` lines (size or `<DIR>`, mtime) with buttons `Overwrite / Skip / All / Cancel` (rename: `Overwrite / Cancel`). First-letter hotkeys work; ESC = Cancel.
 - `sync_choice(title, message, buttons, danger)` runs a blocking button-only dialog with its own key loop (usable mid-operation, unlike the async `open_dialog` state machine). `draw_dialog` supports multi-line messages (`\n`-separated; first line bold).
-- `_vfs_stat(fs, path)` returns a `VFile` or `None`: `fs=None`/`LocalFS` uses `os.lstat`; other VFS list the parent dir, cached per operation in `_ow_dir_cache`.
+- `_vfs_stat(fs, path)` returns a `VFile` or `None`: `fs=None`/`LocalFS` uses `os.lstat`; other VFS list the parent dir, cached per operation in `_ow_dir_cache`. A top-level relative name lists `""` (the remote VFS root), not `"/"`.
+- `do_copy` appends the source name when the destination is an existing directory: `os.path.isdir` locally, `_vfs_is_dir()` on other VFS (the VFS root `""`, the panel's own path, or a dir found via `_vfs_stat`)
 - `_confirm_overwrite()` consults `overwrite_all` ("All" pressed earlier), prompts via `_ask_overwrite()`; Skip returns False, Cancel/ESC also sets `op_cancelled`. Both are reset in `_exec_copy_move`.
 - `_copy_file`/`_copy_dir`/`do_copy` return True only if fully copied; `_copy_tagged` returns the fully-copied names. Move deletes only those sources, so skipped or failed files are never lost. In the TarFS batch path, overwrite questions are asked before extraction and `owners`/`dir_owners` map each entry back to its tagged name.
 
