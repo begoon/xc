@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "0.2.54"
+VERSION = "0.2.55"
 
 # ---------------------------------------------------------------------------
 # Logging

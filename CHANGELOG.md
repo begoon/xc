@@ -6,6 +6,15 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.55] - 2026-12-18
+
+### Fixed
+
+- Copying a folder to a directory on SSH, S3, GCS, OCI and other remotes
+  now creates the folder there instead of putting its files straight into
+  the destination; copying a single file into a remote directory works too.
+  Overwrite prompts now also work for names at the top level of a remote.
+
 ## [0.2.54] - 2026-12-17
 
 ### Added
