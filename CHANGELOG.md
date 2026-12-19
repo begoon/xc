@@ -8,6 +8,13 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Much more detail in `~/.xc/xc.log`: a session header (version,
+  Python, ncurses, terminal), keys and actions, menus, dialogs, directory
+  listings with timings, archives and remotes opened and left, transfers
+  with size and speed, copy/move/delete summaries, searches, shell command
+  exit codes, config reloads, SSH and SFTP connections, and tracebacks for
+  errors and crashes. Library debug output is off unless `XC_LOG=debug`.
+
 - SFTP remotes (`.sftp`) for accounts that allow SFTP only, such as web
   hosting, where an `.ssh` remote cannot run commands. `host` can be an
   `~/.ssh/config` alias; PKCS#8 keys (`BEGIN PRIVATE KEY`) work. Uploads

@@ -37,6 +37,7 @@ import sys
 import tarfile
 import tempfile
 import termios
+import threading
 import textwrap
 import time
 import tty
@@ -83,22 +84,125 @@ def truncate_log(path: Path) -> None:
 
 
 class LogFormatter(logging.Formatter):
+    """``2026-12-19T17:36:13.123 INFO  xc: message``, the thread for
+    records from other threads, and the traceback when there is one."""
+
     def format(self, record: logging.LogRecord) -> str:
         ts = datetime.fromtimestamp(record.created).strftime(
             "%Y-%m-%dT%H:%M:%S"
         )
-        msg = record.getMessage()
-        return f"{ts} {record.levelname} {msg}"
+        thread = (
+            ""
+            if record.threadName == "MainThread"
+            else f" [{record.threadName}]"
+        )
+        text = (
+            f"{ts}.{int(record.msecs):03d} {record.levelname:<5} "
+            f"{record.name}{thread}: {record.getMessage()}"
+        )
+        if record.exc_info:
+            text += "\n" + self.formatException(record.exc_info)
+        if record.stack_info:
+            text += "\n" + self.formatStack(record.stack_info)
+        return text
 
 
 def init_logging() -> None:
+    """xc's own records are logged from DEBUG; libraries (boto3,
+    paramiko, google, oci, ...) only from WARNING, unless ``XC_LOG=debug``
+    is set, which logs everything (protocol details, HTTP requests)."""
     log_path = xc_dir() / "xc.log"
     truncate_log(log_path)
     handler = logging.FileHandler(str(log_path), mode="a")
     handler.setFormatter(LogFormatter())
     root = logging.getLogger()
-    root.setLevel(logging.DEBUG)
+    verbose = os.environ.get("XC_LOG", "").lower() == "debug"
+    root.setLevel(logging.DEBUG if verbose else logging.WARNING)
     root.addHandler(handler)
+    log.setLevel(logging.DEBUG)
+    logging.captureWarnings(True)
+
+    def uncaught(exc_type, exc, tb) -> None:
+        if not issubclass(exc_type, KeyboardInterrupt):
+            log.critical("uncaught exception", exc_info=(exc_type, exc, tb))
+        sys.__excepthook__(exc_type, exc, tb)
+
+    def uncaught_thread(args) -> None:
+        name = args.thread.name if args.thread else "?"
+        log.error(
+            "uncaught exception in thread %s",
+            name,
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+
+    sys.excepthook = uncaught
+    threading.excepthook = uncaught_thread
+
+
+def log_startup(dirs: list[str]) -> None:
+    """Session header: everything needed to reproduce a report."""
+    log.info(
+        "==== xc %s start pid=%d args=%s cwd=%s",
+        VERSION,
+        os.getpid(),
+        dirs,
+        os.getcwd(),
+    )
+    uname = os.uname()
+    log.info(
+        "python %s (%s) on %s %s %s; ncurses %s",
+        sys.version.split()[0],
+        sys.executable,
+        uname.sysname,
+        uname.release,
+        uname.machine,
+        ".".join(str(x) for x in curses.ncurses_version),
+    )
+    env = {
+        k: os.environ.get(k, "")
+        for k in (
+            "TERM",
+            "TERM_PROGRAM",
+            "COLORTERM",
+            "LANG",
+            "LC_ALL",
+            "SHELL",
+            "TMUX",
+            "SSH_TTY",
+            "XC_THEME",
+            "XC_LOG",
+        )
+    }
+    log.info(
+        "env %s",
+        " ".join(f"{k}={v}" for k, v in env.items() if v),
+    )
+
+
+def fs_name(fs: "VFS | None") -> str:
+    """Short VFS name for the log: its label (SSH, S3, ...) or class."""
+    if fs is None:
+        return "-"
+    return fs.label or type(fs).__name__
+
+
+def key_name(key: int) -> str:
+    """Readable key for the log (the names xc.conf uses where possible)."""
+    if is_text(key):
+        return "Space" if key == 32 else chr(key)
+    for name, codes in NAMED_KEYS.items():
+        if key in codes:
+            return name
+    if 1 <= key <= 26:
+        return f"Ctrl-{chr(key + 64)}"
+    if key == 27:
+        return "Esc"
+    if curses.KEY_F0 < key <= curses.KEY_F0 + 24:
+        return f"F{key - curses.KEY_F0}"
+    try:
+        return curses.keyname(key).decode()
+    except (ValueError, curses.error):
+        return str(key)
 
 
 log = logging.getLogger("xc")
@@ -3733,14 +3837,24 @@ class SSHFS(VFS):
 
     def _run(self, cmd: str, *, timeout: int = 30) -> str:
         args = self._ssh_args() + [cmd]
+        began = time.monotonic()
         r = subprocess.run(
             args, capture_output=True, text=True, timeout=timeout
         )
+        log.debug(
+            "ssh %s: %s -> exit %d in %.2fs",
+            self.host,
+            shorten_middle(cmd, 160),
+            r.returncode,
+            time.monotonic() - began,
+        )
         if r.returncode != 0:
+            log.warning("ssh %s stderr: %s", self.host, r.stderr.strip())
             raise OSError(r.stderr.strip() or f"ssh command failed: {cmd}")
         return r.stdout
 
     def _popen(self, cmd: str, **kwargs) -> subprocess.Popen:
+        log.debug("ssh %s: start %s", self.host, shorten_middle(cmd, 160))
         return subprocess.Popen(self._ssh_args() + [cmd], **kwargs)
 
     def probe(self, header: bytes, filename: str) -> bool:
@@ -3784,6 +3898,13 @@ class SSHFS(VFS):
             f"xc-ssh-{user or 'default'}-{host}-{port or '22'}",
         )
 
+        log.info(
+            "ssh connect host=%s user=%s port=%s identity=%s",
+            host,
+            user or "-",
+            port or "-",
+            fs.identity or "-",
+        )
         # verify connectivity
         try:
             fs._run("echo ok")
@@ -4038,6 +4159,18 @@ class SFTPFS(VFS):
         import paramiko
 
         args = sftp_connect_args(self.cfg)
+        pkey = args.get("pkey")
+        log.info(
+            "sftp connect %s -> %s:%s user=%s key=%s files=%s proxy=%s",
+            self.cfg["host"],
+            args["hostname"],
+            args["port"],
+            args["username"] or "-",
+            pkey.get_name() if pkey else "-",
+            args.get("key_filename") or "-",
+            "yes" if "sock" in args else "no",
+        )
+        began = time.monotonic()
         client = paramiko.SSHClient()
         client.load_system_host_keys()
         # Like ssh's StrictHostKeyChecking=accept-new: unknown hosts are
@@ -4054,11 +4187,20 @@ class SFTPFS(VFS):
                 ) from e
             raise
         self._client = client
+        log.info(
+            "sftp connected to %s in %.2fs",
+            self.cfg["host"],
+            time.monotonic() - began,
+        )
 
     def sftp(self):
         """The SFTP session, reconnected if the connection dropped."""
         transport = self._client.get_transport() if self._client else None
         if self._sftp is None or not (transport and transport.is_active()):
+            if self._sftp is not None:
+                log.warning(
+                    "sftp %s: connection lost, reconnecting", self.cfg["host"]
+                )
             self.leave_connection()
             self._connect()
         return self._sftp
@@ -4300,7 +4442,13 @@ class Panel:
         self.load_dir()
 
     def report_error(self, err: Exception) -> None:
-        log.error("panel error path=%s err=%s", self.path, err)
+        log.error(
+            "panel error fs=%s path=%r: %s",
+            fs_name(self.fs),
+            self.path,
+            err,
+            exc_info=err if err.__traceback__ else None,
+        )
         if self.on_error:
             self.on_error(error_text(err))
 
@@ -4319,6 +4467,7 @@ class Panel:
         base = (
             [VFile(name="..", file_type=FILE_TYPE_DIR)] if show_dotdot else []
         )
+        started = time.monotonic()
         try:
             files = self.fs.read_dir(self.path)
         except Exception as e:
@@ -4328,6 +4477,13 @@ class Panel:
             self.files = base
             self._note_chdir()
             return
+        log.debug(
+            "list fs=%s path=%r: %d entries in %.2fs",
+            fs_name(self.fs),
+            self.path,
+            len(files),
+            time.monotonic() - started,
+        )
         self.files = base + self.arrange(files)
         self._note_chdir()
 
@@ -4443,6 +4599,7 @@ class Panel:
             dp = self.disk_path(f.name)
             # jBASE data files often carry execute bits: browse, never run
             if dp and read_header(dp, 8) not in JBaseFS.READERS:
+                log.info("run executable %s", dp)
                 self.on_exec(shell_quote(dp))
                 return
         full_path = self.disk_path(f.name)
@@ -4455,11 +4612,19 @@ class Panel:
             if not probe.probe(header, f.name):
                 continue
             self.report_progress(f"Opening {f.name}...")
+            log.info("open %s as %s", full_path, fs_name(probe))
+            started = time.monotonic()
             try:
                 new_fs = probe.enter(header, full_path, cwd=self.path)
             except Exception as e:
                 self.report_error(e)
                 return
+            log.info(
+                "opened %s as %s in %.2fs",
+                full_path,
+                fs_name(new_fs),
+                time.monotonic() - started,
+            )
             self.stack.append(
                 VFSEntry(
                     fs=self.fs,
@@ -4486,7 +4651,10 @@ class Panel:
             self.report_error(e)
             return
         if assoc:
+            log.info("association %s -> %s", f.name, assoc.cmd)
             self.on_run(assoc.cmd, assoc.fire_and_forget)
+        else:
+            log.info("no association for %s", f.name)
 
     def enter_archive_copy(self, f: VFile) -> bool:
         """Open an archive stored in a non-local VFS from a temp copy.
@@ -4572,11 +4740,19 @@ class Panel:
             if not probe.probe(header, name):
                 continue
             self.report_progress(f"Opening {name}...")
+            log.info("open remote %s as %s", path, fs_name(probe))
+            started = time.monotonic()
             try:
                 new_fs = probe.enter(header, path, cwd=self.path)
             except Exception as e:
                 self.report_error(e)
                 return
+            log.info(
+                "opened remote %s as %s in %.2fs",
+                path,
+                fs_name(new_fs),
+                time.monotonic() - started,
+            )
             self.stack.append(
                 VFSEntry(
                     fs=self.fs,
@@ -4606,6 +4782,7 @@ class Panel:
                 break
         else:
             return False
+        log.info("leave session %s (%s)", key, fs_name(chain[k]))
         for fs in chain[k:]:
             fs.release()
         prev = self.stack[k - 1]
@@ -4620,6 +4797,12 @@ class Panel:
     def go_up(self) -> None:
         at_root = not self.path or os.path.dirname(self.path) == self.path
         if at_root and self.stack:
+            log.info(
+                "leave %s back to %s %r",
+                fs_name(self.fs),
+                fs_name(self.stack[-1].fs),
+                self.stack[-1].path,
+            )
             self.fs.release()
             prev = self.stack.pop()
             self.fs = prev.fs
@@ -6044,6 +6227,13 @@ class App:
             conf = {}
         self.apply_keys(conf, errors)
         self.build_menus(conf, errors)
+        log.info(
+            "config %s: %s, %d key bindings, %d errors",
+            conf_path(),
+            "loaded" if stamp else "none",
+            len(self.keytab),
+            len(errors),
+        )
         if errors:
             more = f" (+{len(errors) - 1} more)" if len(errors) > 1 else ""
             self.set_error(f"xc.conf: {errors[0]}{more}")
@@ -6608,6 +6798,7 @@ class App:
             if item.submenu in self.menus:
                 self.menu_selector(item.submenu)
                 return
+        log.info("menu %s: %s", self.menu_active, item.label)
         self.close_menus()
         item.action()
 
@@ -6652,6 +6843,7 @@ class App:
         *action* gets the field values followed by one value per checkbox
         ("x" when checked, "" otherwise).
         """
+        log.debug("dialog open %r", title)
         self.dlg_checks = [[label, bool(on)] for label, on in (checks or [])]
         self.dlg_active = True
         self.dlg_title = title
@@ -6706,6 +6898,7 @@ class App:
         for i, key in enumerate(self.dlg_hist_keys):
             if key and i < len(vals) and vals[i].strip():
                 self.add_input_history(key, vals[i])
+        log.info("dialog %r ok %s", self.dlg_title, vals + checks)
         self.close_dialog()
         if action:
             action(vals + checks)
@@ -6713,6 +6906,9 @@ class App:
     def _dlg_activate_button(self, bi: int) -> None:
         # Convention: the last button cancels; any other confirms.
         if bi == len(self.dlg_buttons) - 1:
+            log.debug(
+                "dialog %r closed (%s)", self.dlg_title, self.dlg_buttons[bi]
+            )
             self.close_dialog()
         else:
             self._dlg_confirm()
@@ -6808,6 +7004,7 @@ class App:
                         break
                 if choice:
                     break
+        log.info("ask %r: %r", title, choice or "Esc")
         self.close_dialog()
         self.draw()
         self.scr.refresh()
@@ -6906,11 +7103,14 @@ class App:
             return True
         new = self._vfs_stat(src_fs, src_path)
         choice = self._ask_overwrite(dst_path, new, existing)
+        if choice in ("all", "overwrite"):
+            log.info("overwrite %s? %s", dst_path, choice)
         if choice == "all":
             self.overwrite_all = True
             return True
         if choice == "overwrite":
             return True
+        log.info("overwrite %s? %s", dst_path, choice or "cancel")
         if choice != "skip":  # cancel / ESC
             self.op_cancelled = True
         return False
@@ -6934,7 +7134,19 @@ class App:
         self.err_msg = msg
         if not msg:
             return
-        log.info("status %s: %s", "error" if error else "info", msg)
+        exc = sys.exc_info()[1]
+        log.log(
+            logging.ERROR if error else logging.INFO,
+            "status %s: %s",
+            "error" if error else "info",
+            msg,
+            # The traceback of the exception being handled, if any.
+            exc_info=(
+                exc
+                if error and exc and not isinstance(exc, OpCancelled)
+                else None
+            ),
+        )
         self.messages = (*self.messages, (msg, error))
 
     def flush_messages(self) -> None:
@@ -7018,11 +7230,31 @@ class App:
                 raise OpCancelled()
 
         _transfer_hooks.append(hook)
+        began = time.monotonic()
+        outcome = "ok"
+        log.debug("%s %s: start, size %d", verb, name, total)
         try:
             hook(0)
             yield info
+        except OpCancelled:
+            outcome = "cancelled"
+            raise
+        except BaseException as e:
+            outcome = f"failed: {e}"
+            raise
         finally:
             _transfer_hooks.pop()
+            secs = time.monotonic() - began
+            log.info(
+                "%s %s: %s, %d of %d bytes in %.2fs (%s/s)",
+                verb,
+                name,
+                outcome,
+                info.done,
+                total,
+                secs,
+                format_size(int(info.done / secs)) if secs > 0 else "-",
+            )
 
     def end_progress(self) -> None:
         self.progress_info = None
@@ -7364,7 +7596,21 @@ class App:
         p.tagged = {}
         p.files = [VFile(name="..", file_type=FILE_TYPE_DIR)]
 
-        if shutil.which("rg"):
+        backend = "rg" if shutil.which("rg") else "python"
+        log.info(
+            "search in %s files=%r text=%r case=%s regex=%s hidden=%s "
+            "gitignore=%s backend=%s",
+            base_dir,
+            file_pat,
+            search_str,
+            case,
+            regex,
+            hidden,
+            gitignore,
+            backend,
+        )
+        began = time.monotonic()
+        if backend == "rg":
             results = self._grep_rg(
                 base_dir, file_pat, search_str, case, regex, hidden, gitignore
             )
@@ -7400,6 +7646,12 @@ class App:
             self.op_cancelled = False
 
         gfs.results.sort(key=lambda f: f.name)
+        log.info(
+            "search done: %d matches%s in %.2fs",
+            len(gfs.results),
+            ", stopped" if cancelled else "",
+            time.monotonic() - began,
+        )
         p.load_dir()
 
         if not gfs.results:
@@ -7463,6 +7715,17 @@ class App:
         self._native_moved: set[str] = set()
         self.op_title = "Move" if is_move else "Copy"
         copied: list[str] = []
+        src_fs = self.panels[self.active].fs
+        dst_fs = self.panels[1 - self.active].fs
+        began = time.monotonic()
+        log.info(
+            "%s %s (%s) -> %r (%s)",
+            self.op_title.lower(),
+            names if names is not None else [src],
+            fs_name(src_fs),
+            dest,
+            fs_name(dst_fs),
+        )
         try:
             if names is not None:
                 copied = self._copy_tagged(names, dest)
@@ -7493,6 +7756,15 @@ class App:
             src_panel = self.panels[self.active]
             for name in copied:
                 src_panel.tagged.pop(name, None)
+            total = len(names) if names is not None else 1
+            log.info(
+                "%s done: %d of %d copied%s in %.2fs",
+                self.op_title.lower(),
+                len(copied),
+                total,
+                ", cancelled" if self.op_cancelled else "",
+                time.monotonic() - began,
+            )
             self.finish_op()
             self._moving = False
 
@@ -7802,8 +8074,10 @@ class App:
     def _do_remove(self, names: list[str]) -> None:
         self.op_cancelled = False
         self.op_title = "Delete"
+        log.info("delete %s", names)
         for n in names:
             if self.op_cancelled:
+                log.info("delete cancelled before %s", n)
                 break
             self.do_delete(n)
         self.finish_op()
@@ -8079,6 +8353,7 @@ class App:
     ) -> None:
         remote_path = p.vfs_path(f.name)
         _, ext = os.path.splitext(f.name)
+        log.info("run %r on %s file %r", cmd, fs_name(p.fs), remote_path)
         try:
             metadata = p.fs.get_metadata(remote_path)
             with (
@@ -8173,10 +8448,17 @@ class App:
         else:
             shell = f"{{ {cmd}; }} 2>&1 | less"
 
+        began = time.monotonic()
         try:
             rc = subprocess.run(
                 [user_shell, "-c", shell], cwd=self.shell_cwd()
             ).returncode
+            log.info(
+                "command exit=%d in %.2fs cwd=%s",
+                rc,
+                time.monotonic() - began,
+                self.shell_cwd(),
+            )
             if fire_and_forget:
                 self.pause_after_run(rc)
             if rc != 0:
@@ -10062,6 +10344,7 @@ class App:
                 self._dlg_history_close(restore=False)
                 return
         if key == 27:  # ESC
+            log.debug("dialog %r closed (Esc)", self.dlg_title)
             self.close_dialog()
             return
         if key in (curses.KEY_ENTER, 10, 13):
@@ -10516,6 +10799,7 @@ class App:
 
     def show_main_screen(self) -> None:
         """Switch to main screen to see command output."""
+        log.debug("main screen")
         curses.endwin()
         sys.stdout.write("\n--- press ESC or Ctrl-O to return ---\n")
         sys.stdout.flush()
@@ -10547,6 +10831,7 @@ class App:
         curses.raw()
 
     def handle_meta(self, key: int) -> None:
+        log.debug("key Esc %s", key_name(key))
         p = self.panels[self.active]
         page_size = max(1, p.visible_rows)
         if is_text(key):
@@ -10611,11 +10896,15 @@ class App:
 
         # Keymaps added by editing the script (add_keymap) come first.
         if is_text(key) and chr(key) in self.keymaps:
+            log.debug("key %s -> keymap", key_name(key))
             self.keymaps[chr(key)]()
             return
         target = self.keytab.get(key)
         if target:
+            log.debug("key %s -> %s", key_name(key), target)
             self.run_target(target)
+        else:
+            log.debug("key %s: not bound", key_name(key))
 
     def handle_help_key(self, key: int) -> None:
         if key in (curses.KEY_UP, 16):
@@ -10659,6 +10948,8 @@ class App:
                 self.hint = "press Ctrl-C again to terminate"
                 continue
             if key == curses.KEY_RESIZE:
+                h, w = self.scr.getmaxyx()
+                log.debug("resize %dx%d", w, h)
                 continue  # redrawn at the new size
             self.ctrl_c_pending = False
             self.hint = ""
@@ -10728,10 +11019,23 @@ def disable_terminal_rep() -> bool:
 
 
 def main(stdscr: curses.window, dirs: list[str]) -> None:
-    disable_terminal_rep()
+    rep_off = disable_terminal_rep()
     saved = load_state()
     theme = pick_theme(saved)
     init_colors(theme)
+    h, w = stdscr.getmaxyx()
+    log.info(
+        "screen %dx%d colors=%d pairs=%d can_change_color=%s theme=%s "
+        "rep_disabled=%s state=%s",
+        w,
+        h,
+        curses.COLORS,
+        curses.COLOR_PAIRS,
+        curses.can_change_color(),
+        theme,
+        rep_off,
+        "loaded" if saved else "none",
+    )
     curses.curs_set(0)
 
     home = str(Path.home())
@@ -10807,12 +11111,17 @@ def entry():
             sys.exit(f"not a directory: {a}")
         dirs.append(d)
     init_logging()
-    log.info("starting xc.py")
+    log_startup(dirs)
+    reason = "quit"
     try:
         curses.wrapper(main, dirs)
-    except (SystemExit, KeyboardInterrupt):
-        pass
+    except (SystemExit, KeyboardInterrupt) as e:
+        reason = type(e).__name__
+    except BaseException:
+        reason = "crash"  # the traceback is logged by sys.excepthook
+        raise
     finally:
+        log.info("exit (%s)", reason)
         oauth_logout_all()
         remove_temp_copies()
 

@@ -78,6 +78,10 @@ With no arguments, `xc` restores both panel directories and remembers which pane
 
 The `pyproject.toml` in the repository is only used for local development tooling (e.g. `black` formatter settings). It is **not** needed to run xc -- `xc.py` is fully self-contained with its own inline dependency declarations.
 
+### Log
+
+xc writes a log to `~/.xc/xc.log` (the last 10 MB are kept). Each session starts with a `==== xc <version> start` line with the Python, ncurses, terminal and screen details, then records the keys and the actions they ran, menu items, dialogs with their values, directory listings with timings, opened and closed archives and remotes, copies and transfers with sizes and speed, searches, shell commands with their exit codes, messages, and errors with their tracebacks. Libraries (boto3, paramiko, Google, OCI, ...) log only warnings; run `XC_LOG=debug xc` to include their full debug output, such as SSH handshakes and HTTP requests. Text typed into the command line and dialogs is logged as entered (commands, paths), so check the log before sharing it.
+
 ### Self-update
 
 To update xc to the latest version from GitHub:

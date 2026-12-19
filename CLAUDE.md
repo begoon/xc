@@ -253,4 +253,11 @@ uv run xc.py
 ## State
 
 App state saved to `~/.xc/xc.json` (panel paths, cursor file names and offsets, active panel, input/command history, per-panel sort, dot files, directory history). `Panel.saved_place()` returns the local dir (the bottom of the VFS stack when inside one) plus the file under the cursor; `App.__init__` calls `restore_place()` only when the panel opened at the saved path.
-Logs at `~/.xc/xc.log`.
+Logs at `~/.xc/xc.log` (truncated to the last 10 MB at start).
+
+### Logging
+
+- `init_logging()`: the `xc` logger at DEBUG; the root logger (libraries) at WARNING unless `XC_LOG=debug`. `LogFormatter` writes `time.ms LEVEL logger [thread]: message` plus tracebacks. `sys.excepthook`/`threading.excepthook` log uncaught exceptions; `logging.captureWarnings`
+- `log_startup()` writes the session header (version, args, python, ncurses, env); `main` logs screen size/colors/theme/rep; `entry` logs `exit (<reason>)`
+- `notify()` attaches the traceback of the exception being handled to `status error` records; `Panel.report_error` logs fs/path with the traceback
+- Logged: keys -> targets (`key_name()`, not text typed into fields), menu items, dialog open/ok (values)/close, `sync_choice` answers, overwrite answers, `Panel.load_dir` (fs, path, count, time), VFS open/leave, associations, `transfer()` start/outcome/bytes/rate, copy/move/delete start and summary, searches (options, backend, matches, time), shell commands (exit, time, cwd), config reloads, SSH commands (`_run`/`_popen`, exit, time, stderr), SFTP connect/reconnect. Use `fs_name(fs)` for the VFS name
