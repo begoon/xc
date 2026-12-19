@@ -1,3 +1,4 @@
+import contextlib
 from contextlib import chdir
 import errno
 import gzip
@@ -19,7 +20,7 @@ import xc
 
 
 def panel(fs, path):
-    p = SimpleNamespace(fs=fs, path=str(path), files=[])
+    p = SimpleNamespace(fs=fs, path=str(path), files=[], tagged={}, stack=[])
     p.reload = lambda: setattr(p, "files", fs.read_dir(str(path)))
     p.disk_path = lambda name: (
         str(Path(path) / name) if isinstance(fs, xc.LocalFS) else ""
@@ -40,6 +41,7 @@ def app(src, dst):
     a.progress = lambda _: False
     a.poll_cancel = lambda: False
     a.finish_op = lambda: None
+    a.transfer = lambda *args, **kwargs: contextlib.nullcontext()
     a._ask_overwrite = lambda *args, **kwargs: "overwrite"
     return a
 
@@ -517,17 +519,16 @@ class AttributeTests(unittest.TestCase):
         """SSHFS whose remote commands run locally with cwd=home."""
         fs = xc.SSHFS()
 
-        def run_bytes(command, *, timeout=60, stdin=None):
-            return subprocess.run(
-                ["/bin/sh", "-c", command],
-                check=True,
-                capture_output=True,
-                input=stdin,
-                cwd=home,
-            ).stdout
-
-        fs._run_bytes = run_bytes
-        fs._run = lambda command, timeout=30: run_bytes(command).decode()
+        fs._popen = lambda command, **kwargs: subprocess.Popen(
+            ["/bin/sh", "-c", command], cwd=home, **kwargs
+        )
+        fs._run = lambda command, timeout=30: subprocess.run(
+            ["/bin/sh", "-c", command],
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=home,
+        ).stdout
         return fs
 
     def test_ssh_copy_into_directory_keeps_names(self):
@@ -559,7 +560,9 @@ class AttributeTests(unittest.TestCase):
         cloud = xc.S3FS()
         objects = {}
         cloud.client = SimpleNamespace(
-            put_object=lambda **kw: objects.update({kw["Key"]: kw["Body"]})
+            put_object=lambda **kw: objects.update(
+                {kw["Key"]: kw["Body"].read()}
+            )
         )
         cloud.read_dir = lambda path: []
         a = app(panel(self.fs, self.src), panel(cloud, ""))
@@ -696,15 +699,9 @@ class AttributeTests(unittest.TestCase):
         dst.symlink_to(victim)
         fs = xc.SSHFS()
 
-        def run(command, *, stdin):
-            return subprocess.run(
-                ["/bin/sh", "-c", command],
-                input=stdin,
-                capture_output=True,
-                check=True,
-            ).stdout
-
-        fs._run_bytes = run
+        fs._popen = lambda command, **kwargs: subprocess.Popen(
+            ["/bin/sh", "-c", command], **kwargs
+        )
         fs.write_file(str(dst), io.BytesIO(b"new"))
         self.assertFalse(dst.is_symlink())
         self.assertEqual(dst.read_bytes(), b"new")
@@ -728,11 +725,11 @@ class AttributeTests(unittest.TestCase):
         a.scr = SimpleNamespace(refresh=lambda: None)
         path = []
 
-        def expand(command, tmp):
+        def expand(command, tmp=None):
             path.append(tmp)
             return (tmp, True)
 
-        a._expand_macro_with_path = expand
+        a.expand_macro = expand
 
         def command(*args, **kwargs):
             self.assertEqual(stat.S_IMODE(os.stat(path[0]).st_mode), 0o755)

@@ -179,8 +179,8 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 
 ### Group operation progress / interrupt
 
-- Copy/move/delete of multiple (or recursive) files report the current file in the status line via `App.progress(msg)`, which draws the message and calls `poll_cancel()`.
-- `poll_cancel()` does a non-blocking `getch()` (under `nodelay(True)`); a bare ESC sets `self.op_cancelled`. `_copy_file`/`do_delete` call `progress()`; `_copy_dir` and the tagged/move loops check `op_cancelled` between items and bail early.
+- Copy/move/delete of multiple (or recursive) files report the current file in the progress box via `App.progress(msg)`, which draws it and calls `poll_cancel()`; byte progress inside a file comes from `transfer()` (see Transfers and cancel).
+- `poll_cancel()` does a non-blocking `getch()` (under `nodelay(True)`); a bare ESC or Ctrl-C sets `self.op_cancelled`. `_copy_file`/`do_delete` call `progress()`; `_copy_dir` and the tagged/move loops check `op_cancelled` between items and bail early.
 - On move, the source delete phase is skipped entirely if the copy was cancelled (no partial-copy data loss).
 - `finish_op()` resets `op_cancelled` and sets the err line to `cancelled` when interrupted.
 
@@ -189,7 +189,46 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 - `list_current_env()` returns `sorted(os.environ.items())`.
 - Modal state on `App`: `envv_mode`, `envv_list`, `envv_cursor`, `envv_offset`.
 - List rows render as `KEY=value` middle-truncated via `shorten_middle()`; below the list the full value wraps across a fixed-height area. An overflow indicator (`... +N chars`) appears on the last line if the value is longer than the full-value area.
-- Binds `k` as a keymap (was previously vim-style "cursor up" in the main panel; use `Up`/`Ctrl-P` for that now).
+- Bound to `k` (action `env-viewer`).
+
+### Keys, actions and xc.conf
+
+- `get_wch()` keys go through `to_key()`: characters become `CharKey` (an `int` subclass), function keys stay plain `int`; `is_text(key)` tells them apart (KEY_DC = 330 = 'Ŋ'). Compare text with `ord(...)` only after `is_text`
+- `define_actions()` builds `self.actions` (name -> `Binding(name, label, section, func, keys, short)`). Default keys, the help screen (`help_lines`), the F-key bar (`key_bar_items`, `short` = bar label) and menu hints (`keys_for`) all come from it. Legacy `self.keymaps` is checked before `self.keytab`
+- `parse_key_name()` parses `x`, `F1`..`F24`, `Shift-F1`..`F12` (-> F13+), `Ctrl-A`..`Z`, named keys. `run_target()` runs an action name or `menu:`/`cmd:`/`pager:`/`bg:` target
+- `~/.xc/xc.conf` (JSON): `read_conf()`/`conf_value()` cache by (mtime, size); `refresh_config()` runs every loop iteration and re-applies `keys` (`apply_keys`), `menus` and `bookmarks` (`build_menus`) when the stamp changes; errors are reported as `xc.conf: ...`
+- Menus: `build_menus()` defines `command`, `edit/view`, `bookmark`, `file`, `go`, `search`, `tools`, `help`, plus conf menus (`user` = F2). `dynamic_menu()` builds `sort`, `options`, `dir-history` on open. `MenuItem` has `hint`, `checked`, `submenu`; `menu_selector(name, anchor)` cascades from `menu_box`. `MENU_BAR` lists the bar menus; `open_bar(i)`, Left/Right switch
+
+### Turbo Vision layout
+
+- Row 0 menu bar (`draw_menu_bar`), panels on rows 1..h-3, row h-2 command/message line (`draw_cmd_line`), row h-1 F-key bar (`draw_key_bar`). `Panel.visible_rows = h - 5` (frame, header, info line)
+- `draw_panel`: double frame (`FRAME_DOUBLE`) on the active panel, column header with sort arrow, junctions drawn before the title, scroll bar, `draw_file_info` line, bottom frame with pos/count and free space or tagged size
+- `disable_terminal_rep()` (start of `main`): ncurses < 6.1 (python-build-standalone ships 6.0) emits the terminfo `rep` capability for runs of non-ASCII chars with the code point cut to a byte (`═`→`P`, `─`→NUL). It NULLs `rep` in `cur_term`'s string table via ctypes (pointer from C `tigetstr`). Reproduce with a terminfo entry that has `rep` (pyte with plain macOS `xterm-256color` hides it)
+- `_draw_shadow` uses `chgat` (text shows through dimmed); `_draw_box(..., double=True)`; `draw_dialog` centers buttons (width 10, ▄/▀ shadows), `[■]` close box, `▐↓▌` history button, `[X]` checkboxes
+- Extra color pairs `CP_HOTKEY`..`CP_KEYLABEL` are defined in both themes
+
+### Panel sort, filter, history
+
+- `Panel.sort_mode`/`sort_reverse` (`SORT_MODES`), `show_hidden`, `filter` (fnmatch glob, dirs kept) applied by `arrange()`; `sort_panel_files()` keeps dirs first. `reload()` keeps cursor name, tags and dir sizes
+- `Panel.chdir(path, select)` unwinds the VFS stack; `_note_chdir` -> `on_chdir` -> `App.note_dir` feeds `dir_history` (`H`) and `prev_dir` (`-`). `AppState` saves `sort`, `show_hidden`, `dir_history`
+
+### Command line
+
+- `expand_macro(cmd, local_path=None)` is the single macro expander (`%%` = `%`). `action_run(cmd, fire_and_forget, background)` runs in `shell_cwd()` (the panel's local dir); a trailing `&` (not `&&`) or `%&` -> `run_background()`; `pause_after_run(rc)` follows conf `pause`; `reload_after_command()` reloads the active panel and a plain local other panel
+- `Ctrl-R` (`handle_cmd_search_key`), `Ctrl-P`/`Ctrl-N` (`cmd_history_step`), `Tab` (`complete_cmd`, popup via `draw_completions`)
+
+### Transfers and cancel
+
+- `OpCancelled(BaseException)` so SDK `except Exception`/retry code lets it through. `App.transfer(verb, name, size)` pushes a hook on `_transfer_hooks`; backends call `transfer_tick(pos)` which redraws the progress box (10 Hz) and raises `OpCancelled` on ESC/Ctrl-C (`poll_cancel`)
+- `ProgressReader` (wraps a source, ticks on read, seekable), `ProgressWriter` (`BytesIO` that ticks on write), `upload_source(data)`, `stream_size(data)`, `TRANSFER_CHUNK`
+- Backends stream: S3 `put_object(Body=upload_source())`, GCS `chunk_size` 8 MB resumable / `download_to_file(ProgressWriter)`, OCI `raw.stream` + `content_length`, GDrive `MediaIoBase*` chunks, Dropbox `iter_content` + 8 MB sessions, SSH `_popen` streaming (`cat` / `_WRITE_SCRIPT`, which writes a temp file and replaces only after exactly N bytes; on cancel stdin is closed before kill)
+- `_copy_file` wraps read/write in `self.transfer(...)`; `Panel.enter_archive_copy` and `_action_run_remote` use `Panel.transfer`/`end_transfer`. `progress()` shows the box for deletes; `finish_op()` calls `end_progress()`
+- Tests: `tests/test_transfer.py` (fake S3/GCS HTTP servers with real SDKs, SSH via local shell, Dropbox/OCI fakes)
+
+### Search
+
+- `start_grep` opens a dialog with checkboxes (`open_dialog(..., checks=[...])`, values passed as `"x"`/`""`); options kept in `grep_opts`. `exec_grep` uses `_grep_rg` when `rg` is on PATH, else `_grep_python`; `search_ticker` handles progress/ESC
+- Quick search (`handle_search_key`): prefix first, then substring; `Ctrl-S`/`Down` next, `Ctrl-R`/`Up` previous; other keys exit and are processed
 
 ## Development
 
@@ -204,5 +243,5 @@ uv run xc.py
 
 ## State
 
-App state saved to `~/.xc/xc.json` (panel paths, cursor file names and offsets, active panel, input/command history). `Panel.saved_place()` returns the local dir (the bottom of the VFS stack when inside one) plus the file under the cursor; `App.__init__` calls `restore_place()` only when the panel opened at the saved path.
+App state saved to `~/.xc/xc.json` (panel paths, cursor file names and offsets, active panel, input/command history, per-panel sort, dot files, directory history). `Panel.saved_place()` returns the local dir (the bottom of the VFS stack when inside one) plus the file under the cursor; `App.__init__` calls `restore_place()` only when the panel opened at the saved path.
 Logs at `~/.xc/xc.log`.

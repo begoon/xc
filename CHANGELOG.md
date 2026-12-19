@@ -6,6 +6,64 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Turbo Vision layout: a menu bar (`F9`, or `Esc` + first letter) with
+  File, Edit, Go, Search, Tools, Options and Help menus, a function key bar
+  at the bottom, double frame on the active panel, column headers with the
+  sort mark, a scroll bar, a file info line and free space in each panel.
+  Menus pop up at the cursor, cascade and show each item's shortcut; dialogs
+  have centered buttons with shadows, a close box, history buttons and
+  checkboxes.
+- Midnight Commander function keys: `F1` help, `F2` user menu, `F3` view,
+  `F4` edit, `F5` copy, `F6` move, `Shift-F6` rename, `F7` mkdir,
+  `Shift-F4` touch, `F8` delete, `F9` menu bar, `F10` quit.
+- `~/.xc/xc.conf` now also configures `keys` (bind any key to an action,
+  `menu:`, `cmd:`, `pager:` or `bg:` target), `menus` (user menu on `F2`,
+  replace built-in menus, submenus), `bookmarks`, `editor`, `viewer` and
+  `pause`. It is re-read when it changes; `Tools` > `Edit ~/.xc/xc.conf`
+  opens it. The help screen is generated from the active key table.
+- A progress box with a bar, speed and time left for copy, move, delete
+  and remote downloads/uploads. `Esc` or `Ctrl-C` cancels in the middle of
+  a file on every VFS; a cancelled copy leaves no partial target, an SSH
+  upload keeps the existing file, and a move keeps its sources.
+- Sorting by name, extension, size or time, reversed (`,`), dot files
+  toggle (`.`), panel filter (`f`), previous directory (`-`), directory
+  history (`H`), swap panels (`w`), invert tags (`*`), `Insert` to tag,
+  copy path to clipboard (`Y`, also over ssh via OSC 52). Sort, hidden and
+  history are saved.
+- Command line: `Ctrl-R` reverse search, `Ctrl-P`/`Ctrl-N` history, `Tab`
+  completion of paths and commands, `Delete`, `Home`, `End`, `Ctrl-W`;
+  a trailing `&` runs in the background; `"pause"` waits after a command.
+- Find dialogs (`s`, `S`) with case, regular expression, hidden files and
+  `.gitignore` options; `S` uses ripgrep when it is installed.
+- Quick search (`/`) matches substrings and walks matches with
+  `Ctrl-S`/`Ctrl-R`.
+- `%%` macro for a literal `%`.
+
+### Changed
+
+- Remote reads and writes stream in chunks (S3, GCS, OCI, Google Drive,
+  Dropbox, SSH), so large files no longer time out over SSH and transfers
+  can be interrupted.
+- Default bookmarks only list directories that exist.
+- Tags survive panel reloads; copied files are untagged after a copy.
+- Shell commands reload the panels once afterwards and run in the local
+  directory of the active panel.
+
+### Fixed
+
+- Box-drawing lines no longer turn into `PPPP` or gaps in terminals
+  whose terminfo has `rep` (a bug in the ncurses 6.0 bundled with uv's
+  Python); `Ctrl-L` repaints the whole screen.
+- `Delete` and other function keys no longer insert characters such as
+  `Ŋ` in input fields.
+- Macros such as `%f` are now expanded in `;` and `:` commands.
+- Errors in the status line are cleared by the next key.
+- `%&` really runs a command in the background.
+- README: removed the nonexistent `h`/`l` navigation keys and the
+  "no config file" note; search results are a flat list.
+
 ## [0.2.55] - 2026-12-18
 
 ### Fixed

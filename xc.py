@@ -14,7 +14,9 @@
 
 from __future__ import annotations
 
+import base64
 import bz2
+import contextlib
 import curses
 import errno
 import fnmatch
@@ -24,6 +26,7 @@ import json
 import logging
 import lzma
 import os
+import re
 import select
 import shlex
 import shutil
@@ -114,6 +117,11 @@ class AppState:
     cursors: list[str] = field(default_factory=lambda: ["", ""])
     offsets: list[int] = field(default_factory=lambda: [0, 0])
     theme: str = ""
+    # Per panel sort order: [mode, reverse] (mode in SORT_MODES).
+    sort: list[list] = field(default_factory=lambda: [["name", False]] * 2)
+    show_hidden: bool = True
+    # Recently visited local directories, newest first.
+    dir_history: list[str] = field(default_factory=list)
 
 
 def load_state() -> AppState | None:
@@ -134,6 +142,19 @@ def load_state() -> AppState | None:
         st.cmd_history = data.get("cmd_history", [])
         theme = data.get("theme", "")
         st.theme = theme if theme in THEMES else ""
+        sort = data.get("sort", [])
+        for side in (0, 1):
+            if (
+                side < len(sort)
+                and isinstance(sort[side], list)
+                and len(sort[side]) == 2
+                and sort[side][0] in SORT_MODES
+            ):
+                st.sort[side] = [sort[side][0], bool(sort[side][1])]
+        st.show_hidden = bool(data.get("show_hidden", True))
+        hist = data.get("dir_history", [])
+        if isinstance(hist, list):
+            st.dir_history = [d for d in hist if isinstance(d, str)][:50]
         cursors = data.get("cursors", [])
         offsets = data.get("offsets", [])
         for side in (0, 1):
@@ -159,6 +180,9 @@ def save_state(st: AppState) -> None:
                     "cursors": st.cursors,
                     "offsets": st.offsets,
                     "theme": st.theme,
+                    "sort": st.sort,
+                    "show_hidden": st.show_hidden,
+                    "dir_history": st.dir_history,
                 },
                 indent=2,
             )
@@ -348,6 +372,31 @@ def sort_files(files: list[VFile]) -> list[VFile]:
     return sorted(files, key=lambda f: (not f.is_dir(), f.name))
 
 
+SORT_MODES = ("name", "ext", "size", "time")
+
+
+def sort_panel_files(
+    files: list[VFile], mode: str = "name", reverse: bool = False
+) -> list[VFile]:
+    """Directories first, then files, each group ordered by *mode*
+    (``name``, ``ext``, ``size`` or ``time``); *reverse* flips the order
+    inside the groups. Ties fall back to the name."""
+    by_name = sorted(files, key=lambda f: f.name, reverse=reverse)
+    if mode == "ext":
+        key = lambda f: os.path.splitext(f.name)[1].lower()  # noqa: E731
+    elif mode == "size":
+        key = lambda f: f.size  # noqa: E731
+    elif mode == "time":
+        key = lambda f: f.mod_time or 0  # noqa: E731
+    else:
+        key = None
+    if key is not None:
+        by_name = sorted(by_name, key=key, reverse=reverse)
+    return [f for f in by_name if f.is_dir()] + [
+        f for f in by_name if not f.is_dir()
+    ]
+
+
 def _expand_home(path: str) -> str:
     """Expand ~, $HOME, and $(HOME) prefixes in *path*."""
     home = os.path.expanduser("~")
@@ -386,6 +435,49 @@ _user_assoc_cache: (
     tuple[tuple[int, int], list[tuple[set[str], Assoc]]] | None
 ) = None
 
+# (mtime_ns, size) -> parsed ~/.xc/xc.conf
+_conf_cache: tuple[tuple[int, int], dict] | None = None
+
+
+def conf_path() -> Path:
+    return Path.home() / ".xc" / "xc.conf"
+
+
+def conf_stamp() -> tuple[int, int] | None:
+    try:
+        st = conf_path().stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def read_conf() -> dict:
+    """The parsed ``~/.xc/xc.conf`` (``{}`` when there is none), cached until
+    the file changes. Raises OSError("xc.conf: ...") when it is invalid."""
+    global _conf_cache
+    stamp = conf_stamp()
+    if stamp is None:
+        _conf_cache = None
+        return {}
+    if _conf_cache is not None and _conf_cache[0] == stamp:
+        return _conf_cache[1]
+    try:
+        conf = json.loads(conf_path().read_text())
+    except (OSError, ValueError) as e:
+        raise OSError(f"xc.conf: {e}") from e
+    if not isinstance(conf, dict):
+        raise OSError("xc.conf: must be a JSON object")
+    _conf_cache = (stamp, conf)
+    return conf
+
+
+def conf_value(key: str, default: object = None) -> object:
+    """A top-level xc.conf value; *default* when missing or invalid."""
+    try:
+        return read_conf().get(key, default)
+    except OSError:
+        return default
+
 
 def _norm_ext(ext: str) -> str:
     ext = ext.strip().lower()
@@ -401,20 +493,14 @@ def user_associations() -> list[tuple[set[str], Assoc]]:
     Raises OSError with a short message when the file is invalid.
     """
     global _user_assoc_cache
-    path = Path.home() / ".xc" / "xc.conf"
-    try:
-        st = path.stat()
-    except OSError:
+    stamp = conf_stamp()
+    if stamp is None:
         _user_assoc_cache = None
         return []
-    stamp = (st.st_mtime_ns, st.st_size)
     if _user_assoc_cache is not None and _user_assoc_cache[0] == stamp:
         return _user_assoc_cache[1]
-    try:
-        conf = json.loads(path.read_text())
-    except (OSError, ValueError) as e:
-        raise OSError(f"xc.conf: {e}") from e
-    items = conf.get("associations", []) if isinstance(conf, dict) else None
+    conf = read_conf()
+    items = conf.get("associations", [])
     if not isinstance(items, list):
         raise OSError("xc.conf: 'associations' must be a list")
     result: list[tuple[set[str], Assoc]] = []
@@ -566,6 +652,123 @@ def remove_temp_copies() -> None:
         except OSError:
             pass
     TEMP_COPIES.clear()
+
+
+# ---------------------------------------------------------------------------
+# Transfers: progress and cancellation
+# ---------------------------------------------------------------------------
+
+
+class OpCancelled(BaseException):
+    """The user cancelled a running transfer (ESC or Ctrl-C).
+
+    A BaseException so that SDK code catching ``Exception`` (and retrying)
+    lets it through; every operation that installs a transfer hook catches
+    it explicitly.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("cancelled")
+
+
+# Installed by App while a copy/download/upload runs. Called with the
+# current position in the stream being transferred (or None to only check
+# for cancellation); raises OpCancelled when the user cancels.
+_transfer_hooks: list[Callable[[int | None], None]] = []
+
+TRANSFER_CHUNK = 256 * 1024
+
+
+def transfer_tick(pos: int | None = None) -> None:
+    if _transfer_hooks:
+        _transfer_hooks[-1](pos)
+
+
+class ProgressReader(io.RawIOBase):
+    """Read-only stream wrapper reporting its position to the transfer hook,
+    so that long reads/uploads show progress and can be cancelled."""
+
+    def __init__(self, raw: io.IOBase) -> None:
+        self.raw = raw
+        self.pos = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        try:
+            return bool(self.raw.seekable())
+        except Exception:
+            return False
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        self.pos = self.raw.seek(offset, whence)
+        return self.pos
+
+    def tell(self) -> int:
+        try:
+            return self.raw.tell()
+        except Exception:
+            return self.pos
+
+    def read(self, n: int | None = -1) -> bytes:
+        parts: list[bytes] = []
+        want = -1 if n is None or n < 0 else n
+        while want != 0:
+            size = TRANSFER_CHUNK if want < 0 else min(want, TRANSFER_CHUNK)
+            chunk = self.raw.read(size)
+            if not chunk:
+                break
+            if isinstance(chunk, str):
+                chunk = chunk.encode()
+            parts.append(chunk)
+            self.pos += len(chunk)
+            transfer_tick(self.pos)
+            if want > 0:
+                want -= len(chunk)
+        return b"".join(parts)
+
+    def readall(self) -> bytes:
+        return self.read(-1)
+
+    def readinto(self, b) -> int:  # type: ignore[override]
+        data = self.read(len(b))
+        b[: len(data)] = data
+        return len(data)
+
+    def close(self) -> None:
+        # The source is closed by whoever opened it.
+        super().close()
+
+
+class ProgressWriter(io.BytesIO):
+    """In-memory download buffer reporting the downloaded size."""
+
+    def write(self, b) -> int:  # type: ignore[override]
+        n = super().write(b)
+        transfer_tick(self.tell())
+        return n
+
+
+def stream_size(data: io.IOBase) -> int:
+    pos = data.tell()
+    end = data.seek(0, io.SEEK_END)
+    data.seek(pos)
+    return end - pos
+
+
+def upload_source(data: io.IOBase) -> ProgressReader:
+    """A seekable stream with progress for an upload. A non-seekable source
+    (e.g. a download from another remote) is read into memory first."""
+    try:
+        seekable = bool(data.seekable())
+    except Exception:
+        seekable = False
+    if not seekable:
+        data = io.BytesIO(ProgressReader(data).read())
+    if isinstance(data, ProgressReader):
+        return data
+    return ProgressReader(data)
 
 
 class VFS(ABC):
@@ -2150,8 +2353,11 @@ class S3FS(VFS):
     def write_file(self, path: str, data: io.IOBase) -> None:
         if not self.client:
             raise OSError("S3 not connected")
-        body = data.read()
-        self.client.put_object(Bucket=self.bucket, Key=path, Body=body)
+        # A seekable body is streamed by botocore in this thread, so the
+        # progress hook sees the upload and can cancel it.
+        self.client.put_object(
+            Bucket=self.bucket, Key=path, Body=upload_source(data)
+        )
 
     def mkdir_all(self, path: str) -> None:
         pass  # implicit in S3
@@ -2230,7 +2436,7 @@ class GCSFS(VFS):
             raise OSError("GCS not connected")
         bucket = self.client.bucket(self.bucket_name)
         blob = bucket.blob(path)
-        buf = io.BytesIO()
+        buf = ProgressWriter()
         blob.download_to_file(buf)
         buf.seek(0)
         return buf
@@ -2240,7 +2446,10 @@ class GCSFS(VFS):
             raise OSError("GCS not connected")
         bucket = self.client.bucket(self.bucket_name)
         blob = bucket.blob(path)
-        blob.upload_from_file(data)
+        # Resumable upload in 8 MB chunks (a multiple of 256 KB), read
+        # from the stream between requests: shows progress, cancellable.
+        blob.chunk_size = 8 * 1024 * 1024
+        blob.upload_from_file(upload_source(data))
 
     def mkdir_all(self, path: str) -> None:
         pass  # implicit in GCS
@@ -2364,14 +2573,23 @@ class OCIFS(VFS):
         if not self.client:
             raise OSError("OCI not connected")
         resp = self.client.get_object(self.namespace, self.bucket, path)
-        buf = io.BytesIO(resp.data.content)
+        buf = ProgressWriter()
+        for chunk in resp.data.raw.stream(TRANSFER_CHUNK, decode_content=False):
+            buf.write(chunk)
+        buf.seek(0)
         return buf
 
     def write_file(self, path: str, data: io.IOBase) -> None:
         if not self.client:
             raise OSError("OCI not connected")
-        body = data.read()
-        self.client.put_object(self.namespace, self.bucket, path, body)
+        body = upload_source(data)
+        self.client.put_object(
+            self.namespace,
+            self.bucket,
+            path,
+            body,
+            content_length=stream_size(body),
+        )
 
     def mkdir_all(self, path: str) -> None:
         pass  # implicit in OCI Object Storage
@@ -3079,8 +3297,10 @@ class GDriveFS(VFS):
             request = self.service.files().get_media(
                 fileId=item.id, supportsAllDrives=True
             )
-        buf = io.BytesIO()
-        downloader = MediaIoBaseDownload(buf, request)
+        buf = ProgressWriter()
+        downloader = MediaIoBaseDownload(
+            buf, request, chunksize=4 * 1024 * 1024
+        )
         done = False
         while not done:
             _, done = downloader.next_chunk()
@@ -3100,7 +3320,10 @@ class GDriveFS(VFS):
         from googleapiclient.http import MediaIoBaseUpload
 
         media = MediaIoBaseUpload(
-            data, mimetype="application/octet-stream", resumable=True
+            upload_source(data),
+            mimetype="application/octet-stream",
+            chunksize=8 * 1024 * 1024,
+            resumable=True,
         )
         if existing is not None:
             self.service.files().update(
@@ -3147,7 +3370,8 @@ class GDriveFS(VFS):
         self._listing.clear()
 
 
-DROPBOX_UPLOAD_CHUNK = 32 * 1024 * 1024
+# Upload session chunk (a multiple of 4 MB); each one is a blocking request.
+DROPBOX_UPLOAD_CHUNK = 8 * 1024 * 1024
 
 
 def _dropbox_revoke(token: str) -> None:
@@ -3300,10 +3524,14 @@ class DropboxFS(VFS):
     def read_file(self, path: str) -> io.IOBase:
         self._client()
         _, resp = self.dbx.files_download(self._path(path))
+        buf = ProgressWriter()
         try:
-            return io.BytesIO(resp.content)
+            for chunk in resp.iter_content(TRANSFER_CHUNK):
+                buf.write(chunk)
         finally:
             resp.close()
+        buf.seek(0)
+        return buf
 
     def write_file(self, path: str, data: io.IOBase) -> None:
         self._client()
@@ -3510,23 +3738,8 @@ class SSHFS(VFS):
             raise OSError(r.stderr.strip() or f"ssh command failed: {cmd}")
         return r.stdout
 
-    def _run_bytes(
-        self,
-        cmd: str,
-        *,
-        timeout: int = 60,
-        stdin: bytes | None = None,
-    ) -> bytes:
-        args = self._ssh_args() + [cmd]
-        r = subprocess.run(
-            args,
-            capture_output=True,
-            input=stdin,
-            timeout=timeout,
-        )
-        if r.returncode != 0:
-            raise OSError(r.stderr.decode(errors="replace").strip())
-        return r.stdout
+    def _popen(self, cmd: str, **kwargs) -> subprocess.Popen:
+        return subprocess.Popen(self._ssh_args() + [cmd], **kwargs)
 
     def probe(self, header: bytes, filename: str) -> bool:
         if not filename.lower().endswith(".ssh"):
@@ -3590,31 +3803,94 @@ class SSHFS(VFS):
         return sort_files(files)
 
     def read_file(self, path: str) -> io.IOBase:
-        q = path.replace("'", "'\\''")
-        data = self._run_bytes(f"cat '{q}'")
-        return io.BytesIO(data)
+        """Stream ``cat`` output in chunks (no time limit; the transfer hook
+        shows progress and kills ssh when the user cancels)."""
+        proc = self._popen(
+            f"cat {shlex.quote(path)}",
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        buf = ProgressWriter()
+        try:
+            assert proc.stdout is not None and proc.stderr is not None
+            while True:
+                chunk = proc.stdout.read1(TRANSFER_CHUNK)
+                if not chunk:
+                    break
+                buf.write(chunk)
+            err = proc.stderr.read()
+            rc = proc.wait()
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+        if rc != 0:
+            raise OSError(
+                err.decode(errors="replace").strip() or "ssh cat failed"
+            )
+        buf.seek(0)
+        return buf
+
+    # Receives exactly argv[2] bytes into a temp file next to the target and
+    # only then replaces it (an existing regular file is rewritten in place,
+    # keeping its inode). A cancelled or broken transfer leaves the target
+    # untouched.
+    _WRITE_SCRIPT = (
+        "import os, shutil, signal, sys, tempfile\n"
+        "signal.signal(signal.SIGHUP, lambda *a: sys.exit(1))\n"
+        "p=sys.argv[1]; size=int(sys.argv[2])\n"
+        "fd,tmp=tempfile.mkstemp(prefix='.xc-copy-',dir=os.path.dirname(os.path.abspath(p)))\n"
+        "try:\n"
+        " with os.fdopen(fd,'wb') as out: shutil.copyfileobj(sys.stdin.buffer,out)\n"
+        " got=os.path.getsize(tmp)\n"
+        " if got!=size: sys.exit('incomplete upload: %d of %d bytes' % (got,size))\n"
+        " if os.path.exists(p) and not os.path.islink(p):\n"
+        "  with open(tmp,'rb') as src, open(p,'wb') as out: shutil.copyfileobj(src,out)\n"
+        " else:\n"
+        "  os.replace(tmp,p)\n"
+        "finally:\n"
+        " if os.path.lexists(tmp): os.unlink(tmp)\n"
+    )
 
     def write_file(self, path: str, data: io.IOBase) -> None:
-        content = data.read()
-        if isinstance(content, str):
-            content = content.encode()
-        script = (
-            "import os, shutil, stat, sys, tempfile\n"
-            "p=sys.argv[1]\n"
-            "if os.path.exists(p) and not os.path.islink(p):\n"
-            " with open(p,'wb') as out: shutil.copyfileobj(sys.stdin.buffer,out)\n"
-            " sys.exit(0)\n"
-            "fd,tmp=tempfile.mkstemp(prefix='.xc-copy-',dir=os.path.dirname(os.path.abspath(p)))\n"
-            "try:\n"
-            " with os.fdopen(fd,'wb') as out: shutil.copyfileobj(sys.stdin.buffer,out)\n"
-            " os.replace(tmp,p)\n"
-            "finally:\n"
-            " if os.path.lexists(tmp): os.unlink(tmp)\n"
+        src = upload_source(data)
+        size = stream_size(src)
+        proc = self._popen(
+            f"python3 -c {shlex.quote(self._WRITE_SCRIPT)} "
+            f"{shlex.quote(path)} {size}",
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
-        self._run_bytes(
-            f"python3 -c {shlex.quote(script)} {shlex.quote(path)}",
-            stdin=content,
-        )
+        try:
+            assert proc.stdin is not None and proc.stderr is not None
+            try:
+                while True:
+                    chunk = src.read(TRANSFER_CHUNK)
+                    if not chunk:
+                        break
+                    proc.stdin.write(chunk)
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass  # the remote side failed; its stderr says why
+            err = proc.stderr.read()
+            rc = proc.wait()
+        except BaseException:
+            # Cancelled: EOF makes the remote side see a short upload and
+            # remove its temp file; kill ssh only if it does not finish.
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            raise
+        if rc != 0:
+            raise OSError(
+                err.decode(errors="replace").strip() or "ssh upload failed"
+            )
 
     def mkdir_all(self, path: str) -> None:
         q = path.replace("'", "'\\''")
@@ -3732,6 +4008,18 @@ class Panel:
         self.stack: list[VFSEntry] = []
         self.tagged: dict[str, bool] = {}
         self.dir_sizes: dict[str, int] = {}
+        self.sort_mode = "name"
+        self.sort_reverse = False
+        self.show_hidden = True
+        self.filter = ""  # glob; files that do not match are hidden
+        self.prev_dir = ""  # previous local directory, for "-"
+        self.on_chdir: Callable[[str], None] | None = None
+        self._local_path: str | None = None
+        self.visible_rows = 1  # file rows on screen, set when drawn
+        # Set by App: progress box context for downloads (archive copies).
+        self.transfer: Callable[..., contextlib.AbstractContextManager] | None
+        self.transfer = None
+        self.end_transfer: Callable[[], None] | None = None
         self.load_dir()
 
     def report_error(self, err: Exception) -> None:
@@ -3761,8 +4049,75 @@ class Panel:
             # Keep ".." so the user can still navigate back out of an
             # unreadable directory instead of being trapped.
             self.files = base
+            self._note_chdir()
             return
-        self.files = base + files
+        self.files = base + self.arrange(files)
+        self._note_chdir()
+
+    def arrange(self, files: list[VFile]) -> list[VFile]:
+        """Apply the hidden-file toggle, the filter and the sort order."""
+        if isinstance(self.fs, GrepFS):
+            return files
+        if not self.show_hidden:
+            files = [f for f in files if not f.name.startswith(".")]
+        if self.filter:
+            pat = self.filter.lower()
+            files = [
+                f
+                for f in files
+                if f.is_dir() or fnmatch.fnmatch(f.name.lower(), pat)
+            ]
+        return sort_panel_files(files, self.sort_mode, self.sort_reverse)
+
+    def resort(self) -> None:
+        """Re-apply the sort order without reading the directory again."""
+        f = self.selected_file()
+        name = f.name if f else ""
+        dotdot = [f for f in self.files if f.name == ".."]
+        rest = [f for f in self.files if f.name != ".."]
+        self.files = dotdot + self.arrange(rest)
+        if name:
+            self.select_name(name)
+
+    def _note_chdir(self) -> None:
+        """Track local directory changes for "-" and the history menu."""
+        if self.stack or not isinstance(self.fs, LocalFS):
+            return
+        if self._local_path == self.path:
+            return
+        if self._local_path is not None:
+            self.prev_dir = self._local_path
+        self._local_path = self.path
+        if self.on_chdir:
+            self.on_chdir(self.path)
+
+    def local_dir(self) -> str:
+        """The local directory shown, or the one a VFS was entered from."""
+        if self.stack:
+            return self.stack[0].path
+        if isinstance(self.fs, LocalFS):
+            return self.path
+        return os.getcwd()
+
+    def chdir(self, path: str, select: str = "") -> bool:
+        """Leave any VFS and show local directory *path* (relative paths
+        start from the current local directory)."""
+        target = os.path.abspath(
+            os.path.join(self.local_dir(), expand_home(path.strip()))
+        )
+        if not os.path.isdir(target):
+            self.report_error(OSError(f"not a directory: {path}"))
+            return False
+        while self.stack:
+            self.fs.release()
+            self.fs = self.stack.pop().fs
+        self.path = target
+        self.cursor = 0
+        self.offset = 0
+        self.load_dir()
+        if select:
+            self.select_name(select)
+        return True
 
     def enter(self) -> None:
         if self.cursor >= len(self.files):
@@ -3878,9 +4233,25 @@ class Panel:
         fd, tmp = tempfile.mkstemp(prefix="xc-", suffix="-" + f.name)
         TEMP_COPIES.add(tmp)
         owned = False
+        progress = (
+            self.transfer(verb, f.name, f.size)
+            if self.transfer
+            else contextlib.nullcontext()
+        )
         try:
-            with os.fdopen(fd, "wb") as out, self.fs.read_file(src) as inp:
-                shutil.copyfileobj(inp, out)
+            try:
+                with (
+                    progress,
+                    os.fdopen(fd, "wb") as out,
+                    self.fs.read_file(src) as inp,
+                ):
+                    shutil.copyfileobj(ProgressReader(inp), out)
+            except OpCancelled:
+                self.on_error("cancelled")
+                return True
+            finally:
+                if self.end_transfer:
+                    self.end_transfer()
             header = read_header(tmp, 32)
             for probe in probes:
                 if not probe.probe(header, f.name):
@@ -4040,9 +4411,18 @@ class Panel:
         return None
 
     def reload(self) -> None:
+        """Re-read the directory, keeping the cursor on the same file and
+        the tags and calculated sizes of files that still exist."""
         cur, off = self.cursor, self.offset
+        f = self.selected_file()
+        name = f.name if f else ""
+        tagged, sizes = self.tagged, self.dir_sizes
         self.load_dir()
-        self.move_to(cur)
+        names = {f.name for f in self.files}
+        self.tagged = {n: True for n in tagged if n in names}
+        self.dir_sizes = {n: v for n, v in sizes.items() if n in names}
+        if not (name and self.select_name(name)):
+            self.move_to(cur)
         self.offset = off
 
     def is_dir_link(self, f: VFile) -> bool:
@@ -4092,8 +4472,11 @@ class Panel:
 @dataclass
 class MenuItem:
     key: str
-    label: str
+    label: str  # "-" draws a separator
     action: Callable[[], None]
+    hint: str = ""  # action name whose key is shown on the right
+    checked: bool = False  # draws a check mark (sort order, toggles)
+    submenu: str = ""  # opens this menu as a cascade instead of closing
 
 
 @dataclass
@@ -4107,6 +4490,91 @@ class MenuState:
     name: str
     cursor: int
     offset: int
+    anchor: tuple[int, int] | None = None
+
+
+# ---------------------------------------------------------------------------
+# Keys
+# ---------------------------------------------------------------------------
+
+
+class CharKey(int):
+    """A typed character, as opposed to a curses function key code.
+
+    ``get_wch()`` returns characters as ``str`` and function keys as ``int``.
+    Function key codes (257..511) overlap code points such as ``Ŋ`` (330 is
+    also ``KEY_DC``), so text input accepts only ``CharKey`` values.
+    """
+
+
+def to_key(k: int | str) -> int:
+    return CharKey(ord(k)) if isinstance(k, str) else k
+
+
+def is_text(key: int) -> bool:
+    """True for a printable typed character (not a function key)."""
+    return isinstance(key, CharKey) and key >= 32 and key != 127
+
+
+# Named keys for xc.conf "keys" and the help screen: name -> key codes.
+NAMED_KEYS: dict[str, tuple[int, ...]] = {
+    "Up": (curses.KEY_UP,),
+    "Down": (curses.KEY_DOWN,),
+    "Left": (curses.KEY_LEFT,),
+    "Right": (curses.KEY_RIGHT,),
+    "PgUp": (curses.KEY_PPAGE,),
+    "PgDn": (curses.KEY_NPAGE,),
+    "Home": (curses.KEY_HOME,),
+    "End": (curses.KEY_END,),
+    "Enter": (curses.KEY_ENTER, 10, 13),
+    "Tab": (9,),
+    "Shift-Tab": (curses.KEY_BTAB,),
+    "Backspace": (curses.KEY_BACKSPACE, 127, 8),
+    "Space": (32,),
+    "Insert": (curses.KEY_IC,),
+    "Delete": (curses.KEY_DC,),
+}
+
+
+def parse_key_name(name: str) -> tuple[str, tuple[int, ...]]:
+    """Parse a key name from xc.conf into (display name, key codes).
+
+    Accepted: a single character (``x``, ``Y``, ``-``), ``F1``..``F24``,
+    ``Shift-F1``..``Shift-F12`` (F13..F24 on xterm-like terminals),
+    ``Ctrl-A``..``Ctrl-Z`` and the names in NAMED_KEYS (case-insensitive).
+    Raises ValueError for anything else.
+    """
+    if len(name) == 1:
+        if name == " ":
+            return "Space", (32,)
+        return name, (ord(name),)
+    low = name.strip().lower()
+    for disp, codes in NAMED_KEYS.items():
+        if disp.lower() == low:
+            return disp, codes
+    if low.startswith("ctrl-") and len(low) == 6 and "a" <= low[5] <= "z":
+        return f"Ctrl-{low[5].upper()}", (ord(low[5]) - 96,)
+    shift = low.startswith("shift-")
+    rest = low[6:] if shift else low
+    if rest.startswith("f") and rest[1:].isdigit():
+        n = int(rest[1:])
+        if shift and 1 <= n <= 12:
+            return f"Shift-F{n}", (curses.KEY_F0 + n + 12,)
+        if not shift and 1 <= n <= 24:
+            return f"F{n}", (curses.KEY_F0 + n,)
+    raise ValueError(f"unknown key name {name!r}")
+
+
+@dataclass
+class Binding:
+    """A built-in action that keys, menus and xc.conf can refer to."""
+
+    name: str  # stable id used in xc.conf, e.g. "copy", "toggle-hidden"
+    label: str  # help/menu text
+    section: str  # help section
+    func: Callable[[], None]
+    keys: tuple[str, ...] = ()  # default keys (parse_key_name names)
+    short: str = ""  # label in the function key bar
 
 
 # ---------------------------------------------------------------------------
@@ -4120,6 +4588,11 @@ def read_header(path: str, n: int) -> bytes:
             return f.read(n)
     except OSError:
         return b""
+
+
+def shell_escape(s: str) -> str:
+    """Backslash-escape shell special characters (for Tab completion)."""
+    return re.sub(r"([\\\s'\"$&;|()<>*?\[\]#~!{}`])", r"\\\1", s)
 
 
 def shell_quote(s: str) -> str:
@@ -4157,6 +4630,56 @@ INTERACTIVE_CMDS = {
 }
 
 
+def copy_to_clipboard(text: str) -> str:
+    """Copy *text* with pbcopy/wl-copy/xclip/xsel, or the OSC 52 escape
+    sequence (works through ssh in most terminals). Returns the method."""
+    tools = [
+        (["pbcopy"], True),
+        (["wl-copy"], bool(os.environ.get("WAYLAND_DISPLAY"))),
+        (["xclip", "-selection", "clipboard"], bool(os.environ.get("DISPLAY"))),
+        (["xsel", "--clipboard", "--input"], bool(os.environ.get("DISPLAY"))),
+    ]
+    if not os.environ.get("SSH_TTY"):  # over ssh, the local terminal wins
+        for cmd, usable in tools:
+            if not usable or not shutil.which(cmd[0]):
+                continue
+            try:
+                subprocess.run(
+                    cmd,
+                    input=text.encode(),
+                    check=True,
+                    timeout=5,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return cmd[0]
+            except (OSError, subprocess.SubprocessError):
+                continue
+    seq = "\033]52;c;" + base64.b64encode(text.encode()).decode() + "\a"
+    if os.environ.get("TMUX"):
+        seq = "\033Ptmux;" + seq.replace("\033", "\033\033") + "\033\\"
+    sys.stdout.write(seq)
+    sys.stdout.flush()
+    return "OSC 52"
+
+
+# Written by "edit ~/.xc/xc.conf" when the file does not exist yet.
+DEFAULT_CONF = """{
+  "keys": {
+    "ctrl-g": "pager:git log --oneline -30"
+  },
+  "menus": {
+    "user": [
+      {"key": "s", "label": "git status", "cmd": "git status", "pager": true},
+      {"key": "d", "label": "git diff", "cmd": "git diff"},
+      {"key": "y", "label": "copy path", "action": "copy-path"}
+    ]
+  },
+  "associations": []
+}
+"""
+
+
 def is_interactive_cmd(cmd: str) -> bool:
     parts = cmd.split()
     if not parts:
@@ -4164,9 +4687,15 @@ def is_interactive_cmd(cmd: str) -> bool:
     return os.path.basename(parts[0]) in INTERACTIVE_CMDS
 
 
-def calc_dir_size(path: str) -> int:
+def calc_dir_size(
+    path: str, cancelled: Callable[[], bool] | None = None
+) -> int:
+    """Total size of the files under *path*; raises OpCancelled when
+    *cancelled* (checked once per directory) returns True."""
     total = 0
     for dirpath, _dirs, filenames in os.walk(path):
+        if cancelled and cancelled():
+            raise OpCancelled()
         for fn in filenames:
             try:
                 total += os.path.getsize(os.path.join(dirpath, fn))
@@ -4456,6 +4985,17 @@ CP_FRAME = 23
 CP_INPUT = 24
 CP_BUTTON = 25
 CP_BUTTONSEL = 26
+CP_HOTKEY = 27  # hotkey letters in menus and the menu bar
+CP_MENUKEYSEL = 28  # hotkey letter on the selected menu item
+CP_HEADER = 29  # panel column headers
+CP_BTNSHADOW = 30  # button shadow on a dialog
+CP_BTNSHADOW_RED = 31  # button shadow on a red dialog
+CP_BUTTONKEY = 32  # hotkey letter on a button
+CP_SCROLL = 33  # panel scroll bar
+CP_KEYNUM = 34  # function key names in the key bar
+CP_KEYLABEL = 35  # function key labels in the key bar
+CP_HISTSIDE = 36  # half blocks around a dialog history button
+CP_HISTSIDE_RED = 37  # the same on a red dialog
 
 EXT_COLORS: dict[str, int] = {
     ".jpg": CP_EXT_IMAGE,
@@ -4577,6 +5117,17 @@ def init_colors(theme: str = "classic") -> None:
             CP_INPUT: (white, blue),
             CP_BUTTON: (k.COLOR_BLACK, k.COLOR_GREEN),
             CP_BUTTONSEL: (white, k.COLOR_GREEN),
+            CP_HOTKEY: (k.COLOR_RED, gray),
+            CP_MENUKEYSEL: (k.COLOR_RED, k.COLOR_GREEN),
+            CP_HEADER: (yellow, blue),
+            CP_BTNSHADOW: (k.COLOR_BLACK, gray),
+            CP_BTNSHADOW_RED: (k.COLOR_BLACK, k.COLOR_RED),
+            CP_BUTTONKEY: (yellow, k.COLOR_GREEN),
+            CP_SCROLL: (k.COLOR_CYAN, blue),
+            CP_KEYNUM: (k.COLOR_RED, gray),
+            CP_KEYLABEL: (k.COLOR_BLACK, gray),
+            CP_HISTSIDE: (k.COLOR_GREEN, gray),
+            CP_HISTSIDE_RED: (k.COLOR_GREEN, k.COLOR_RED),
         }
     else:
         if curses.can_change_color():
@@ -4609,6 +5160,17 @@ def init_colors(theme: str = "classic") -> None:
             CP_INPUT: (k.COLOR_BLACK, k.COLOR_CYAN),
             CP_BUTTON: (k.COLOR_WHITE, k.COLOR_BLACK),
             CP_BUTTONSEL: (k.COLOR_BLACK, k.COLOR_WHITE),
+            CP_HOTKEY: (k.COLOR_YELLOW, k.COLOR_BLACK),
+            CP_MENUKEYSEL: (k.COLOR_RED, k.COLOR_CYAN),
+            CP_HEADER: (k.COLOR_YELLOW, blue),
+            CP_BTNSHADOW: (_bright(k.COLOR_BLACK), k.COLOR_BLACK),
+            CP_BTNSHADOW_RED: (k.COLOR_BLACK, k.COLOR_RED),
+            CP_BUTTONKEY: (k.COLOR_YELLOW, k.COLOR_BLACK),
+            CP_SCROLL: (k.COLOR_CYAN, blue),
+            CP_KEYNUM: (k.COLOR_WHITE, k.COLOR_BLACK),
+            CP_KEYLABEL: (k.COLOR_BLACK, k.COLOR_CYAN),
+            CP_HISTSIDE: (k.COLOR_BLACK, k.COLOR_BLACK),
+            CP_HISTSIDE_RED: (k.COLOR_BLACK, k.COLOR_RED),
         }
     for pair, (fg, bg) in pairs.items():
         curses.init_pair(pair, fg, bg)
@@ -4619,7 +5181,23 @@ def init_colors(theme: str = "classic") -> None:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class ProgressInfo:
+    """What the progress box shows during a long operation."""
+
+    title: str
+    text: str
+    done: int = 0
+    total: int = 0
+    rate: float = 0.0
+
+
 class App:
+    # Defaults for state used by file operations (tests build an App with
+    # __new__ and set only what they need).
+    op_title = ""
+    progress_info: ProgressInfo | None = None
+
     def __init__(
         self,
         stdscr: curses.window,
@@ -4641,12 +5219,13 @@ class App:
         self.cmd_line_saved: list[str] = []
         self.search_mode = False
         self.search_query: list[str] = []
-        self.grep_mode = 0  # 0=off, 1=file pattern, 2=search string
-        self.grep_sensitive = True
-        self.grep_with_grep = False
-        self.grep_edit: list[str] = []
-        self.grep_cursor = 0
-        self.grep_file_pattern = ""
+        # Find dialog checkboxes, remembered for the session.
+        self.grep_opts = {
+            "case": True,
+            "regex": False,
+            "hidden": False,
+            "gitignore": False,
+        }
         # Per-field input history, keyed by purpose.
         self.input_history: dict[str, list[str]] = {}
         # Modal input dialog (replaces inline status-line prompts)
@@ -4659,6 +5238,7 @@ class App:
         self.dlg_buttons: list[str] = []
         self.dlg_focus = 0  # 0..nfields-1 = field; nfields+i = button i
         self.dlg_danger = False
+        self.dlg_checks: list[list] = []  # [label, checked]
         self.dlg_action: Callable[[list[str]], None] | None = None
         self.dlg_hist_keys: list[str] = []  # history key per field ("" = none)
         self.dlg_hist_idx = -1
@@ -4668,6 +5248,16 @@ class App:
         self.menu_cursor = 0
         self.menu_offset = 0
         self.menu_stack: list[MenuState] = []
+        self.menu_bar = -1  # index in MENU_BAR while a bar menu is open
+        self.last_bar = 0
+        self.menu_anchor: tuple[int, int] | None = None
+        self.menu_box: tuple[int, int, int, int] | None = None
+        self.help_offset = 0
+        self.cmd_search: list[str] | None = None  # Ctrl-R query
+        self.cmd_search_idx = -1
+        self.cmd_search_failed = False
+        self.cmd_walk_idx = -1  # Ctrl-P/Ctrl-N position in cmd_history
+        self.cmd_completions: list[str] = []  # Tab candidates shown
         self.keymaps: dict[str, Callable[[], None]] = {}
         self.err_msg = ""
         self.op_cancelled = False  # set when ESC interrupts a group op
@@ -4741,14 +5331,927 @@ class App:
             ),
         ]
 
+        self.show_hidden = True
+        self.dir_history: list[str] = []
+        for panel in self.panels:
+            panel.transfer = self.transfer
+            panel.end_transfer = self.end_transfer
+            panel.on_chdir = self.note_dir
+
         if saved:
             self.input_history = saved.input_history
             self.cmd_history = saved.cmd_history
+            self.dir_history = list(saved.dir_history)
+            self.show_hidden = saved.show_hidden
             if saved.active in (0, 1):
                 self.active = saved.active
             for side, p in enumerate(self.panels):
+                p.sort_mode, p.sort_reverse = saved.sort[side]
+                p.show_hidden = self.show_hidden
+                p.reload()
                 if saved.panels[side : side + 1] == [p.path]:
                     p.restore_place(saved.cursors[side], saved.offsets[side])
+        for p in self.panels:
+            self.note_dir(p.path)
+
+        self.actions: dict[str, Binding] = {}
+        self.keytab: dict[int, str] = {}
+        self.key_specs: dict[str, str] = {}
+        self._conf_stamp: tuple[int, int] | None = None
+        self.define_actions()
+        self.refresh_config(force=True)
+
+    # -- Actions, keys and xc.conf --
+
+    def define_actions(self) -> None:
+        """The built-in actions with their default keys. Keys, menus, the
+        help screen and the function key bar are all derived from this."""
+
+        def P() -> Panel:
+            return self.panels[self.active]
+
+        def rows() -> int:
+            return max(1, P().visible_rows)
+
+        B = Binding
+        nav, sel, files = "Navigation", "Selection", "Files"
+        acts = [
+            B(
+                "up",
+                "cursor up",
+                nav,
+                lambda: P().move_to(P().cursor - 1),
+                ("Up", "Ctrl-P"),
+            ),
+            B(
+                "down",
+                "cursor down",
+                nav,
+                lambda: P().move_to(P().cursor + 1),
+                ("Down", "Ctrl-N", "j"),
+            ),
+            B(
+                "page-up",
+                "page up",
+                nav,
+                lambda: P().move_to(P().cursor - rows()),
+                ("PgUp", "Left"),
+            ),
+            B(
+                "page-down",
+                "page down",
+                nav,
+                lambda: P().move_to(P().cursor + rows()),
+                ("PgDn", "Right", "Ctrl-V"),
+            ),
+            B(
+                "half-page-up",
+                "half a page up",
+                nav,
+                lambda: P().move_to(P().cursor - max(1, rows() // 2)),
+                ("Ctrl-U",),
+            ),
+            B(
+                "half-page-down",
+                "half a page down",
+                nav,
+                lambda: P().move_to(P().cursor + max(1, rows() // 2)),
+                ("Ctrl-D",),
+            ),
+            B(
+                "top",
+                "first file",
+                nav,
+                lambda: P().move_to(0),
+                ("Home", "Ctrl-A", "^"),
+            ),
+            B(
+                "bottom",
+                "last file",
+                nav,
+                lambda: P().move_to(len(P().files) - 1),
+                ("End", "Ctrl-E", "G"),
+            ),
+            B(
+                "enter",
+                "open dir, archive, remote; run file",
+                nav,
+                lambda: P().enter(),
+                ("Enter",),
+            ),
+            B(
+                "parent",
+                "parent directory",
+                nav,
+                lambda: P().go_up(),
+                ("Backspace",),
+            ),
+            B(
+                "switch-panel",
+                "switch panel",
+                nav,
+                self.action_switch_panel,
+                ("Tab",),
+            ),
+            B("back", "previous directory", nav, self.action_back, ("-",)),
+            B(
+                "dir-history",
+                "directory history",
+                nav,
+                lambda: self.open_menu("dir-history"),
+                ("H",),
+            ),
+            B("chdir", "go to directory...", nav, self.action_chdir),
+            B(
+                "sync-panels",
+                "other panel to this directory",
+                nav,
+                self.action_sync_panels,
+                ("=",),
+            ),
+            B(
+                "swap-panels",
+                "swap panels",
+                nav,
+                self.action_swap_panels,
+                ("w",),
+            ),
+            B("reload", "reload panels", nav, self.action_reload, ("Ctrl-L",)),
+            B(
+                "tag",
+                "tag file, move down",
+                sel,
+                self.action_tag,
+                ("Space", "Insert"),
+            ),
+            B("tag-all", "tag all files", sel, self.action_tag_all, ("+",)),
+            B("untag-all", "untag all", sel, self.action_untag_all, ("_",)),
+            B(
+                "invert-tags",
+                "invert tags",
+                sel,
+                self.action_invert_tags,
+                ("*",),
+            ),
+            B(
+                "dir-size",
+                "calculate directory sizes",
+                sel,
+                self.calc_selected_dir_sizes,
+                ("i",),
+            ),
+            B("view", "view", files, self.action_view, ("F3",), "View"),
+            B("edit", "edit", files, self.action_edit, ("F4",), "Edit"),
+            B("copy", "copy", files, self.action_copy, ("F5",), "Copy"),
+            B("move", "move", files, self.action_move, ("F6",), "Move"),
+            B(
+                "mkdir",
+                "make directory",
+                files,
+                self.action_mkdir,
+                ("F7",),
+                "Mkdir",
+            ),
+            B("delete", "delete", files, self.action_remove, ("F8",), "Delete"),
+            B("rename", "rename", files, self.action_rename, ("Shift-F6",)),
+            B(
+                "touch",
+                "create empty file",
+                files,
+                self.action_touch,
+                ("Shift-F4",),
+            ),
+            B("chmod", "change permissions", files, self.action_chmod),
+            B(
+                "copy-path",
+                "copy path to clipboard",
+                files,
+                self.action_copy_path,
+                ("Y",),
+            ),
+            B(
+                "menu-bar",
+                "menu bar",
+                "Menus",
+                self.action_menu_bar,
+                ("F9",),
+                "Menu",
+            ),
+            B(
+                "user-menu",
+                "user menu (xc.conf)",
+                "Menus",
+                lambda: self.open_menu("user"),
+                ("F2",),
+                "User",
+            ),
+            B(
+                "command-menu",
+                "file commands",
+                "Menus",
+                lambda: self.open_menu("command"),
+                ("x",),
+            ),
+            B(
+                "edit-menu",
+                "edit/view with...",
+                "Menus",
+                lambda: self.open_menu("edit/view"),
+                ("e",),
+            ),
+            B(
+                "bookmarks",
+                "bookmarks",
+                "Menus",
+                lambda: self.open_menu("bookmark"),
+                ("b",),
+            ),
+            B("remotes", "remotes", "Menus", self.action_remotes, ("r",)),
+            B(
+                "sort-menu",
+                "sort order",
+                "Menus",
+                lambda: self.open_menu("sort"),
+                (",",),
+            ),
+            B(
+                "quick-search",
+                "quick search in panel",
+                "Search",
+                self.action_quick_search,
+                ("/",),
+            ),
+            B(
+                "filter",
+                "filter panel by pattern",
+                "Search",
+                self.action_filter,
+                ("f",),
+            ),
+            B(
+                "find-files",
+                "find files",
+                "Search",
+                lambda: self.start_grep(False),
+                ("s",),
+            ),
+            B(
+                "grep",
+                "find text in files",
+                "Search",
+                lambda: self.start_grep(True),
+                ("S",),
+            ),
+            B(
+                "shell",
+                "command line (on terminal)",
+                "Command line",
+                lambda: self.start_cmd(1),
+                (";",),
+            ),
+            B(
+                "pager",
+                "command line (output in less)",
+                "Command line",
+                lambda: self.start_cmd(2),
+                (":",),
+            ),
+            B(
+                "main-screen",
+                "show command output",
+                "Command line",
+                self.show_main_screen,
+                ("Ctrl-O",),
+            ),
+            B("processes", "processes", "Tools", self.action_processes, ("p",)),
+            B(
+                "path-viewer",
+                "PATH directories",
+                "Tools",
+                self.action_path_viewer,
+                ("o",),
+            ),
+            B(
+                "env-viewer",
+                "environment variables",
+                "Tools",
+                self.action_env_viewer,
+                ("k",),
+            ),
+            B(
+                "edit-config",
+                "edit ~/.xc/xc.conf",
+                "Tools",
+                self.action_edit_config,
+            ),
+            B(
+                "toggle-hidden",
+                "show/hide dot files",
+                "Options",
+                self.action_toggle_hidden,
+                (".",),
+            ),
+            B(
+                "toggle-theme",
+                "next color theme",
+                "Options",
+                self.action_toggle_theme,
+                ("T",),
+            ),
+            B(
+                "sort-name",
+                "sort by name",
+                "Options",
+                lambda: self.action_sort("name"),
+            ),
+            B(
+                "sort-ext",
+                "sort by extension",
+                "Options",
+                lambda: self.action_sort("ext"),
+            ),
+            B(
+                "sort-size",
+                "sort by size",
+                "Options",
+                lambda: self.action_sort("size"),
+            ),
+            B(
+                "sort-time",
+                "sort by modified time",
+                "Options",
+                lambda: self.action_sort("time"),
+            ),
+            B(
+                "sort-reverse",
+                "reverse sort order",
+                "Options",
+                self.action_sort_reverse,
+            ),
+            B("help", "help", "Other", self.action_help, ("F1", "h"), "Help"),
+            B("quit", "quit", "Other", self.action_quit, ("F10", "q"), "Quit"),
+        ]
+        self.actions = {b.name: b for b in acts}
+
+    def valid_target(self, target: str) -> bool:
+        if target in self.actions:
+            return True
+        kind, sep, arg = target.partition(":")
+        return bool(sep and arg) and kind in ("menu", "cmd", "pager", "bg")
+
+    def run_target(self, target: str) -> None:
+        """Run an action name or a "menu:", "cmd:", "pager:" or "bg:"
+        target (from xc.conf keys and menus)."""
+        if target in self.actions:
+            self.actions[target].func()
+            return
+        kind, _, arg = target.partition(":")
+        if kind == "menu":
+            self.open_menu(arg)
+        elif kind == "cmd":
+            self.action_run(arg, fire_and_forget=True)
+        elif kind == "pager":
+            self.action_run(arg)
+        elif kind == "bg":
+            self.action_run(arg, background=True)
+
+    def apply_keys(self, conf: dict, errors: list[str]) -> None:
+        """Build the key table from the defaults and xc.conf "keys"."""
+        specs: dict[str, str] = {}  # display key name -> target
+        for b in self.actions.values():
+            for k in b.keys:
+                specs[parse_key_name(k)[0]] = b.name
+        user = conf.get("keys", {})
+        if not isinstance(user, dict):
+            errors.append("'keys' must be an object")
+            user = {}
+        for name, target in user.items():
+            try:
+                disp, _ = parse_key_name(name)
+            except ValueError as e:
+                errors.append(f"keys: {e}")
+                continue
+            if target is None or target == "":
+                specs.pop(disp, None)
+            elif isinstance(target, str) and self.valid_target(target):
+                specs[disp] = target
+            else:
+                errors.append(f"keys: {name}: unknown action {target!r}")
+        self.key_specs = specs
+        self.keytab = {}
+        for disp, target in specs.items():
+            for code in parse_key_name(disp)[1]:
+                self.keytab[code] = target
+
+    def keys_for(self, target: str) -> list[str]:
+        return [k for k, t in self.key_specs.items() if t == target]
+
+    def refresh_config(self, force: bool = False) -> None:
+        """(Re)load keys and menus when ~/.xc/xc.conf changed."""
+        stamp = conf_stamp()
+        if not force and stamp == self._conf_stamp:
+            return
+        self._conf_stamp = stamp
+        errors: list[str] = []
+        try:
+            conf = read_conf()
+        except OSError as e:
+            if self.keytab:  # keep the last good configuration
+                self.set_error(str(e))
+                return
+            errors.append(str(e).removeprefix("xc.conf: "))
+            conf = {}
+        self.apply_keys(conf, errors)
+        self.build_menus(conf, errors)
+        if errors:
+            more = f" (+{len(errors) - 1} more)" if len(errors) > 1 else ""
+            self.set_error(f"xc.conf: {errors[0]}{more}")
+
+    # -- Menus from actions and xc.conf --
+
+    def action_item(
+        self, key: str, name: str, label: str = "", checked: bool = False
+    ) -> MenuItem:
+        b = self.actions[name]
+        text = label or b.label[:1].upper() + b.label[1:]
+        return MenuItem(
+            key, text, lambda: self.run_target(name), hint=name, checked=checked
+        )
+
+    @staticmethod
+    def separator() -> MenuItem:
+        return MenuItem("", "-", lambda: None)
+
+    def default_bookmarks(self) -> list[MenuItem]:
+        home = Path.home()
+        candidates = [
+            ("h", "home", home),
+            ("d", "desktop", home / "Desktop"),
+            ("w", "downloads", home / "Downloads"),
+            ("o", "documents", home / "Documents"),
+            ("g", "github", home / "github"),
+            ("i", "iproov", home / "iproov"),
+            ("b", "dropbox", home / "Dropbox"),
+            ("t", "temp", Path(tempfile.gettempdir())),
+            ("/", "root", Path("/")),
+        ]
+        items = [
+            MenuItem(k, label, lambda p=str(path): self.go_to(p))
+            for k, label, path in candidates
+            if path.is_dir()
+        ]
+        if sys.platform == "darwin" and shutil.which("fork"):
+            items.append(MenuItem("f", "fork", lambda: self.action_run("fork")))
+        return items
+
+    def go_to(self, path: str) -> None:
+        self.panels[self.active].chdir(path)
+
+    def conf_menu_items(
+        self, items: object, where: str, errors: list[str]
+    ) -> list[MenuItem]:
+        """Menu items from xc.conf: {"key", "label"} plus one of "cmd"
+        (with optional "pager"/"background"), "action", "menu" or "path";
+        {"label": "-"} is a separator."""
+        if not isinstance(items, list):
+            errors.append(f"{where} must be a list")
+            return []
+        out: list[MenuItem] = []
+        for n, it in enumerate(items, 1):
+            if not isinstance(it, dict):
+                errors.append(f"{where} #{n} must be an object")
+                continue
+            label = str(it.get("label", ""))
+            key = it.get("key", "")
+            if label == "-":
+                out.append(self.separator())
+                continue
+            if not isinstance(key, str) or len(key) > 1:
+                errors.append(f"{where} #{n}: 'key' must be one character")
+                continue
+            if "cmd" in it:
+                cmd = str(it["cmd"])
+                pager = bool(it.get("pager", False))
+                bg = bool(it.get("background", False))
+                out.append(
+                    MenuItem(
+                        key,
+                        label or cmd,
+                        lambda c=cmd, pg=pager, b=bg: self.action_run(
+                            c, fire_and_forget=not pg, background=b
+                        ),
+                    )
+                )
+            elif "action" in it:
+                target = str(it["action"])
+                if not self.valid_target(target):
+                    errors.append(f"{where} #{n}: unknown action {target!r}")
+                    continue
+                if target in self.actions and not label:
+                    out.append(self.action_item(key, target))
+                else:
+                    out.append(
+                        MenuItem(
+                            key,
+                            label or target,
+                            lambda t=target: self.run_target(t),
+                            hint=target if target in self.actions else "",
+                        )
+                    )
+            elif "menu" in it:
+                sub = str(it["menu"])
+                out.append(
+                    MenuItem(
+                        key,
+                        label or sub,
+                        lambda m=sub: self.open_menu(m),
+                        submenu=sub,
+                    )
+                )
+            elif "path" in it:
+                path = str(it["path"])
+                out.append(
+                    MenuItem(key, label or path, lambda p=path: self.go_to(p))
+                )
+            else:
+                errors.append(
+                    f"{where} #{n}: needs 'cmd', 'action', 'menu' or 'path'"
+                )
+        return out
+
+    def build_menus(self, conf: dict, errors: list[str]) -> None:
+        I = self.action_item
+        sep = self.separator
+        self.menus = {}
+        self.add_menu(
+            "command",
+            [
+                I("c", "copy", "Copy"),
+                I("m", "move", "Move"),
+                I("d", "delete", "Delete"),
+                I("k", "mkdir", "Mkdir"),
+                I("t", "touch", "Touch"),
+                I("p", "chmod", "Chmod"),
+                I("r", "rename", "Rename"),
+                I("g", "chdir", "Chdir"),
+            ],
+        )
+        edit = [
+            ("e", "vi", "vi %F"),
+            ("m", "mcedit", "mcedit %F"),
+            ("v", "mcview", "mcview %F"),
+            ("l", "less", "less %F"),
+            ("j", "jq", "cat %F | jq ."),
+            ("x", "xxd", "xxd -g 1 %F"),
+        ]
+        if sys.platform == "darwin":
+            edit.append(("c", "cot", "cot %F"))
+        self.add_menu(
+            "edit/view",
+            [
+                MenuItem(k, label, lambda c=cmd: self.action_run(c))
+                for k, label, cmd in edit
+            ],
+        )
+        bookmarks = conf.get("bookmarks")
+        if bookmarks is None:
+            self.add_menu("bookmark", self.default_bookmarks())
+        else:
+            items = []
+            if isinstance(bookmarks, list):
+                for n, b in enumerate(bookmarks, 1):
+                    if isinstance(b, dict) and "path" in b:
+                        items.append(b)
+                    else:
+                        errors.append(f"bookmarks #{n} needs a 'path'")
+            else:
+                errors.append("'bookmarks' must be a list")
+            self.add_menu(
+                "bookmark", self.conf_menu_items(items, "bookmarks", errors)
+            )
+        self.add_menu(
+            "file",
+            [
+                I("v", "view"),
+                I("e", "edit"),
+                I("c", "copy"),
+                I("m", "move"),
+                I("r", "rename"),
+                I("k", "mkdir"),
+                I("t", "touch"),
+                I("p", "chmod"),
+                I("d", "delete"),
+                sep(),
+                I("y", "copy-path"),
+                I("u", "user-menu", "User menu"),
+                sep(),
+                I("q", "quit"),
+            ],
+        )
+        self.add_menu(
+            "go",
+            [
+                I("g", "chdir"),
+                I("-", "back"),
+                MenuItem(
+                    "h",
+                    "Directory history",
+                    lambda: self.open_menu("dir-history"),
+                    hint="dir-history",
+                    submenu="dir-history",
+                ),
+                MenuItem(
+                    "b",
+                    "Bookmarks",
+                    lambda: self.open_menu("bookmark"),
+                    hint="bookmarks",
+                    submenu="bookmark",
+                ),
+                I("r", "remotes"),
+                sep(),
+                I("=", "sync-panels"),
+                I("w", "swap-panels"),
+                I("l", "reload"),
+            ],
+        )
+        self.add_menu(
+            "search",
+            [
+                I("/", "quick-search"),
+                I("f", "filter"),
+                I("s", "find-files"),
+                I("g", "grep"),
+            ],
+        )
+        self.add_menu(
+            "tools",
+            [
+                I("p", "processes"),
+                I("o", "path-viewer"),
+                I("k", "env-viewer"),
+                I("i", "dir-size"),
+                sep(),
+                I("m", "main-screen"),
+                I("c", "edit-config"),
+            ],
+        )
+        self.add_menu("help", [I("k", "help", "Keys"), I("c", "edit-config")])
+        menus = conf.get("menus", {})
+        if not isinstance(menus, dict):
+            errors.append("'menus' must be an object")
+            menus = {}
+        for name, items in menus.items():
+            self.add_menu(
+                name, self.conf_menu_items(items, f"menus.{name}", errors)
+            )
+
+    def dynamic_menu(self, name: str) -> list[MenuItem] | None:
+        """Menus whose items depend on the current state."""
+        p = self.panels[self.active]
+        I = self.action_item
+        if name in ("sort", "options"):
+            items = [
+                I("n", "sort-name", checked=p.sort_mode == "name"),
+                I("e", "sort-ext", checked=p.sort_mode == "ext"),
+                I("s", "sort-size", checked=p.sort_mode == "size"),
+                I("t", "sort-time", checked=p.sort_mode == "time"),
+                I("r", "sort-reverse", checked=p.sort_reverse),
+            ]
+            if name == "options":
+                items += [
+                    self.separator(),
+                    I(
+                        "h",
+                        "toggle-hidden",
+                        "Show dot files",
+                        checked=self.show_hidden,
+                    ),
+                    I("c", "toggle-theme", f"Theme: {self.theme}"),
+                ]
+            return items
+        if name == "dir-history":
+            here = p.local_dir()
+            dirs = [d for d in self.dir_history if d != here][:35]
+            keys = "123456789abcdefghijklmnopqrstuvwxyz"
+            return [
+                MenuItem(
+                    keys[i],
+                    shorten_middle(shorten_home(d), 64),
+                    lambda d=d: self.go_to(d),
+                )
+                for i, d in enumerate(dirs)
+            ]
+        return None
+
+    def open_menu(self, name: str) -> None:
+        items = self.dynamic_menu(name)
+        if items is not None:
+            if not items:
+                self.set_error("directory history is empty")
+                return
+            self.add_menu(name, items)
+        if name not in self.menus or not self.menus[name].items:
+            if name == "user":
+                self.set_error(
+                    'no user menu: add "menus": {"user": [...]} to '
+                    "~/.xc/xc.conf"
+                )
+            else:
+                self.set_error(f"no menu {name!r}")
+            return
+        self.menu_selector(name)
+
+    # Menu bar: (title, menu name). The first letter is the Alt hotkey.
+    MENU_BAR = (
+        ("File", "file"),
+        ("Edit", "edit/view"),
+        ("Go", "go"),
+        ("Search", "search"),
+        ("Tools", "tools"),
+        ("Options", "options"),
+        ("Help", "help"),
+    )
+
+    def menu_bar_positions(self) -> list[int]:
+        xs, x = [], 2
+        for title, _ in self.MENU_BAR:
+            xs.append(x)
+            x += len(title) + 2
+        return xs
+
+    def action_menu_bar(self) -> None:
+        self.open_bar(max(self.last_bar, 0))
+
+    def open_bar(self, i: int) -> None:
+        i %= len(self.MENU_BAR)
+        self.menu_active = ""
+        self.menu_stack = []
+        self.menu_bar = i
+        self.last_bar = i
+        x = self.menu_bar_positions()[i] - 1
+        name = self.MENU_BAR[i][1]
+        items = self.dynamic_menu(name)
+        if items is not None:
+            self.add_menu(name, items)
+        self.menu_selector(name, anchor=(x, 1))
+
+    # -- Simple actions --
+
+    def action_switch_panel(self) -> None:
+        self.active = 1 - self.active
+
+    def action_reload(self) -> None:
+        for p in self.panels:
+            p.reload()
+        self.scr.clearok(True)  # also repaint the whole terminal
+
+    def action_tag(self) -> None:
+        p = self.panels[self.active]
+        f = p.selected_file()
+        if f and f.name != "..":
+            if f.name in p.tagged:
+                del p.tagged[f.name]
+            else:
+                p.tagged[f.name] = True
+            p.move_to(p.cursor + 1)
+
+    def action_tag_all(self) -> None:
+        p = self.panels[self.active]
+        p.tagged = {f.name: True for f in p.files if f.name != ".."}
+
+    def action_untag_all(self) -> None:
+        self.panels[self.active].tagged = {}
+
+    def action_invert_tags(self) -> None:
+        p = self.panels[self.active]
+        p.tagged = {
+            f.name: True
+            for f in p.files
+            if f.name != ".." and not p.tagged.get(f.name)
+        }
+
+    def action_back(self) -> None:
+        p = self.panels[self.active]
+        if not p.prev_dir:
+            self.set_error("no previous directory")
+            return
+        here = p.local_dir()
+        old = p.prev_dir
+        if p.chdir(old):
+            # Put the cursor on the directory we came from if it is here.
+            if os.path.dirname(here) == p.path:
+                p.select_name(os.path.basename(here))
+
+    def action_swap_panels(self) -> None:
+        self.panels[0], self.panels[1] = self.panels[1], self.panels[0]
+
+    def action_quick_search(self) -> None:
+        self.search_mode = True
+        self.search_query = []
+
+    def start_cmd(self, mode: int) -> None:
+        self.cmd_mode = mode
+
+    def action_help(self) -> None:
+        self.help_mode = True
+        self.help_offset = 0
+
+    def action_quit(self) -> None:
+        self.do_save_state()
+        raise SystemExit(0)
+
+    def editor_cmd(self) -> str:
+        cmd = conf_value("editor")
+        if isinstance(cmd, str) and cmd.strip():
+            return cmd
+        env = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+        return f"{env} %F" if env else "vi %F"
+
+    def viewer_cmd(self) -> str:
+        cmd = conf_value("viewer")
+        if isinstance(cmd, str) and cmd.strip():
+            return cmd
+        return "less %F"
+
+    def action_view(self) -> None:
+        p = self.panels[self.active]
+        f = p.selected_file()
+        if not f:
+            return
+        if f.is_dir() or p.is_dir_link(f):
+            p.enter()
+            return
+        self.action_run(self.viewer_cmd(), fire_and_forget=True)
+
+    def action_edit(self) -> None:
+        f = self.panels[self.active].selected_file()
+        if not f or f.is_dir():
+            self.set_error("not a file")
+            return
+        self.action_run(self.editor_cmd(), fire_and_forget=True)
+
+    def action_edit_config(self) -> None:
+        path = conf_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.write_text(DEFAULT_CONF)
+        cmd = self.editor_cmd()
+        quoted = shell_quote(str(path))
+        if "%F" in cmd:
+            cmd = cmd.replace("%~F", str(path)).replace("%F", quoted)
+        else:
+            cmd = f"{cmd} {quoted}"
+        self.run_shell_cmd(cmd, True)
+        self.refresh_config(force=True)
+
+    def action_copy_path(self) -> None:
+        p = self.panels[self.active]
+        names = [f.name for f in p.files if p.tagged.get(f.name)]
+        if not names:
+            f = p.selected_file()
+            names = [f.name] if f and f.name != ".." else []
+        if not names:
+            return
+        paths = [p.disk_path(n) or p.vfs_path(n) for n in names]
+        text = (
+            " ".join(quote_if_needed(x) for x in paths)
+            if len(paths) > 1
+            else paths[0]
+        )
+        how = copy_to_clipboard(text)
+        self.set_error(f"copied ({how}): {text}")
+
+    def action_toggle_hidden(self) -> None:
+        self.show_hidden = not self.show_hidden
+        for p in self.panels:
+            p.show_hidden = self.show_hidden
+            p.reload()
+        self.set_error(
+            "dot files shown" if self.show_hidden else "dot files hidden"
+        )
+
+    def action_sort(self, mode: str) -> None:
+        p = self.panels[self.active]
+        p.sort_mode = mode
+        p.resort()
+
+    def action_sort_reverse(self) -> None:
+        p = self.panels[self.active]
+        p.sort_reverse = not p.sort_reverse
+        p.resort()
+
+    def action_filter(self) -> None:
+        p = self.panels[self.active]
+
+        def apply(pattern: str) -> None:
+            p.filter = pattern.strip()
+            p.reload()
+
+        self.show_prompt("Filter (glob, empty shows all): ", p.filter, apply)
+
+    def note_dir(self, path: str) -> None:
+        hist = [d for d in self.dir_history if d != path]
+        self.dir_history = ([path] + hist)[:50]
 
     # -- Menus --
 
@@ -4758,18 +6261,29 @@ class App:
     def add_keymap(self, key: str, action: Callable[[], None]) -> None:
         self.keymaps[key] = action
 
-    def menu_selector(self, name: str) -> None:
+    def menu_selector(
+        self, name: str, anchor: tuple[int, int] | None = None
+    ) -> None:
+        """Open menu *name*: under the menu bar (anchor), as a cascade of an
+        open menu, or as a popup at the cursor of the active panel."""
         if self.menu_active:
             self.menu_stack.append(
                 MenuState(
                     name=self.menu_active,
                     cursor=self.menu_cursor,
                     offset=self.menu_offset,
+                    anchor=self.menu_anchor,
                 )
             )
+            if anchor is None and self.menu_box:
+                bx, by, _, _ = self.menu_box
+                anchor = (bx + 3, by + 2 + self.menu_cursor - self.menu_offset)
         self.menu_active = name
         self.menu_cursor = 0
         self.menu_offset = 0
+        self.menu_anchor = anchor
+        self.menu_box = None
+        self._menu_skip_separators(1)
 
     def menu(self, name: str) -> None:
         self.menu_selector(name)
@@ -4780,12 +6294,40 @@ class App:
             self.menu_active = prev.name
             self.menu_cursor = prev.cursor
             self.menu_offset = prev.offset
+            self.menu_anchor = prev.anchor
+            self.menu_box = None
         else:
-            self.menu_active = ""
+            self.close_menus()
 
-    def exec_menu_item(self, item: MenuItem) -> None:
+    def close_menus(self) -> None:
         self.menu_active = ""
         self.menu_stack = []
+        self.menu_bar = -1
+        self.menu_box = None
+
+    def _menu_skip_separators(self, step: int) -> None:
+        menu = self.menus.get(self.menu_active)
+        if not menu or not menu.items:
+            return
+        n = len(menu.items)
+        for _ in range(n):
+            if menu.items[self.menu_cursor].label != "-":
+                return
+            self.menu_cursor = (self.menu_cursor + step) % n
+
+    def exec_menu_item(self, item: MenuItem) -> None:
+        if item.label == "-":
+            return
+        if item.submenu:
+            items = self.dynamic_menu(item.submenu)
+            if items is not None:
+                if not items:
+                    return
+                self.add_menu(item.submenu, items)
+            if item.submenu in self.menus:
+                self.menu_selector(item.submenu)
+                return
+        self.close_menus()
         item.action()
 
     # -- Prompt --
@@ -4822,7 +6364,14 @@ class App:
         message: str = "",
         danger: bool = False,
         hist_keys: list[str] | None = None,
+        checks: list[tuple[str, bool]] | None = None,
     ) -> None:
+        """Open a modal dialog: message, input fields, checkboxes, buttons.
+
+        *action* gets the field values followed by one value per checkbox
+        ("x" when checked, "" otherwise).
+        """
+        self.dlg_checks = [[label, bool(on)] for label, on in (checks or [])]
         self.dlg_active = True
         self.dlg_title = title
         self.dlg_message = message
@@ -4843,6 +6392,7 @@ class App:
         self.dlg_saved = []
 
     def close_dialog(self) -> None:
+        self.dlg_checks = []
         self.dlg_active = False
         self.dlg_action = None
         self.dlg_labels = []
@@ -4854,7 +6404,11 @@ class App:
         self.dlg_saved = []
 
     def _dlg_on_button(self) -> bool:
-        return self.dlg_focus >= len(self.dlg_labels)
+        return self.dlg_focus >= len(self.dlg_labels) + len(self.dlg_checks)
+
+    def _dlg_on_check(self) -> bool:
+        nf = len(self.dlg_labels)
+        return nf <= self.dlg_focus < nf + len(self.dlg_checks)
 
     def _dlg_field_hist_key(self) -> str:
         fi = self.dlg_focus
@@ -4865,13 +6419,14 @@ class App:
     def _dlg_confirm(self) -> None:
         action = self.dlg_action
         vals = ["".join(f) for f in self.dlg_fields]
+        checks = ["x" if on else "" for _, on in self.dlg_checks]
         # Record each field's value into its own history before closing.
         for i, key in enumerate(self.dlg_hist_keys):
             if key and i < len(vals) and vals[i].strip():
                 self.add_input_history(key, vals[i])
         self.close_dialog()
         if action:
-            action(vals)
+            action(vals + checks)
 
     def _dlg_activate_button(self, bi: int) -> None:
         # Convention: the last button cancels; any other confirms.
@@ -4937,7 +6492,10 @@ class App:
         while True:
             self.draw()
             self.scr.refresh()
-            key = self.scr.getch()
+            try:
+                key = to_key(self.scr.get_wch())
+            except curses.error:
+                continue
             if key == 27:  # ESC
                 break
             bi = self.dlg_focus  # no fields: focus is the button index
@@ -4948,7 +6506,7 @@ class App:
                 self.dlg_focus = (bi - 1) % len(buttons)
             elif key in (curses.KEY_RIGHT, 9):  # Right / Tab
                 self.dlg_focus = (bi + 1) % len(buttons)
-            elif 32 <= key <= 0x10FFFF:
+            elif is_text(key):
                 ch = chr(key).lower()
                 for b in buttons:
                     if b and b[0].lower() == ch:
@@ -5073,16 +6631,70 @@ class App:
     def show_progress(self, msg: str) -> None:
         """Refresh the status line before a blocking operation."""
         h, w = self.scr.getmaxyx()
-        self.draw_string(0, h - 3, " " + msg, w, curses.color_pair(CP_STATUS))
+        self.draw_string(0, h - 2, " " + msg, w, curses.color_pair(CP_STATUS))
         self.scr.refresh()
 
     def progress(self, msg: str) -> bool:
         """Show progress and check for ESC between group operation steps."""
-        self.show_progress(msg)
+        self.progress_info = ProgressInfo(
+            title=self.op_title or "Working", text=msg
+        )
+        self.draw()
+        self.scr.refresh()
         return self.poll_cancel()
 
+    @contextlib.contextmanager
+    def transfer(self, verb: str, name: str, total: int = 0):
+        """Show a progress box for one file transfer while the body runs.
+
+        Streams wrapped in ProgressReader/ProgressWriter report positions;
+        ESC or Ctrl-C raises OpCancelled out of the transfer (callers
+        catch it), and sets op_cancelled so a group operation stops.
+        """
+        info = ProgressInfo(
+            title=self.op_title or verb,
+            text=f"{verb} {name}",
+            total=max(total, 0),
+        )
+        start = time.monotonic()
+        last = [0.0]
+
+        def hook(pos: int | None) -> None:
+            nonlocal start
+            if pos is not None:
+                if pos < info.done:  # a new pass (e.g. upload after read)
+                    start = time.monotonic()
+                info.done = pos
+            now = time.monotonic()
+            if now - last[0] < 0.1:
+                return
+            last[0] = now
+            elapsed = now - start
+            info.rate = info.done / elapsed if elapsed > 0.5 else 0.0
+            self.progress_info = info
+            self.draw()
+            self.scr.refresh()
+            if self.poll_cancel():
+                raise OpCancelled()
+
+        _transfer_hooks.append(hook)
+        try:
+            hook(0)
+            yield info
+        finally:
+            _transfer_hooks.pop()
+
+    def end_progress(self) -> None:
+        self.progress_info = None
+        self.op_title = ""
+
+    def end_transfer(self) -> None:
+        """Finish a single transfer outside a group operation."""
+        self.op_cancelled = False
+        self.end_progress()
+
     def poll_cancel(self) -> bool:
-        """Non-blocking check for an ESC keypress to cancel a long op."""
+        """Non-blocking check for ESC or Ctrl-C to cancel a long op."""
         if self.op_cancelled:
             return True
         self.scr.nodelay(True)
@@ -5091,7 +6703,7 @@ class App:
                 k = self.scr.getch()
                 if k == -1:
                     break
-                if k == 27:
+                if k in (27, 3):  # ESC, Ctrl-C (raw mode: no SIGINT)
                     self.op_cancelled = True
                     break
         except curses.error:
@@ -5102,6 +6714,7 @@ class App:
 
     def finish_op(self) -> None:
         """Report the outcome of a finished group operation."""
+        self.end_progress()
         if self.op_cancelled:
             self.set_error("cancelled")
         self.op_cancelled = False
@@ -5118,6 +6731,9 @@ class App:
             cursors=[pl[1] for pl in places],
             offsets=[pl[2] for pl in places],
             theme=self.theme,
+            sort=[[p.sort_mode, p.sort_reverse] for p in self.panels],
+            show_hidden=self.show_hidden,
+            dir_history=self.dir_history,
         )
         save_state(st)
 
@@ -5130,9 +6746,17 @@ class App:
 
     # -- Macro expansion --
 
-    def expand_macro(self, cmd: str) -> tuple[str, bool]:
+    def expand_macro(
+        self, cmd: str, local_path: str | None = None
+    ) -> tuple[str, bool]:
+        """Expand %-macros; returns (command, background).
+
+        *local_path* stands in for %F/%X (a temp copy of a remote file).
+        """
         p = self.panels[self.active]
         f = p.selected_file()
+        if f is not None and f.name == "..":
+            f = None
         background = False
         result: list[str] = []
         runes = list(cmd)
@@ -5153,37 +6777,36 @@ class App:
             if ch == "&":
                 background = True
                 continue
+            elif ch == "%":
+                result.append("%")
+                continue
             elif ch == "f":
                 val = f.name if f else ""
             elif ch == "F":
-                val = p.disk_path(f.name) if f else ""
+                if local_path is not None:
+                    val = local_path
+                else:
+                    val = p.disk_path(f.name) if f else ""
             elif ch == "x":
                 val = f.base_name() if f else ""
             elif ch == "X":
-                if f:
-                    dp = p.disk_path(f.name)
-                    if dp:
-                        base, _ = os.path.splitext(dp)
-                        val = base
-            elif ch == "m":
-                names = [ff.name for ff in p.files if p.tagged.get(ff.name)]
-                if no_quote:
-                    val = " ".join(names)
+                full = local_path
+                if full is None:
+                    full = p.disk_path(f.name) if f else ""
+                if full:
+                    val, _ = os.path.splitext(full)
+            elif ch in "mM":
+                if ch == "m":
+                    vals = [ff.name for ff in p.files if p.tagged.get(ff.name)]
                 else:
-                    val = " ".join(shell_quote(n) for n in names)
-                result.append(val)
-                continue
-            elif ch == "M":
-                paths = [
-                    p.disk_path(ff.name)
-                    for ff in p.files
-                    if p.tagged.get(ff.name) and p.disk_path(ff.name)
-                ]
-                if no_quote:
-                    val = " ".join(paths)
-                else:
-                    val = " ".join(shell_quote(pp) for pp in paths)
-                result.append(val)
+                    vals = [
+                        p.disk_path(ff.name)
+                        for ff in p.files
+                        if p.tagged.get(ff.name) and p.disk_path(ff.name)
+                    ]
+                if not no_quote:
+                    vals = [shell_quote(v) for v in vals]
+                result.append(" ".join(vals))
                 continue
             elif ch == "d":
                 val = os.path.basename(p.path)
@@ -5193,51 +6816,195 @@ class App:
                 result.append("%")
                 result.append(ch)
                 continue
-            if no_quote:
-                result.append(val)
-            else:
-                result.append(shell_quote(val))
+            result.append(val if no_quote else shell_quote(val))
         return "".join(result), background
 
     # -- Grep --
 
     def start_grep(self, with_grep: bool) -> None:
+        """Open the find files (s) / find text (S) dialog."""
         p = self.panels[self.active]
-        if not isinstance(p.fs, LocalFS):
+        if p.stack or not isinstance(p.fs, LocalFS):
             self.set_error("search works only on local filesystem")
             return
-        self.grep_sensitive = True
-        self.grep_with_grep = with_grep
-        self.grep_mode = 1
-        self.grep_edit = list("*.*")
-        self.grep_cursor = len(self.grep_edit)
-        self.grep_file_pattern = ""
+        o = self.grep_opts
+        checks = []
+        if with_grep:
+            checks += [
+                ("case", "Case sensitive"),
+                ("regex", "Regular expression"),
+            ]
+        checks.append(("hidden", "Hidden files and folders"))
+        if shutil.which("rg"):
+            checks.append(("gitignore", "Skip .gitignore'd files"))
+        labels = ["File name:"] + (["Text:"] if with_grep else [])
+        initials = [self.input_history.get("search.pattern", ["*"])[0]]
+        hist = ["search.pattern"]
+        if with_grep:
+            initials.append("")
+            hist.append("search.text")
 
-    def spinner_check_esc(self, frame: int) -> bool:
-        """Update spinner on cmd line row. Returns True if ESC pressed."""
+        def run(vals: list[str]) -> None:
+            nf = len(labels)
+            for (key, _), v in zip(checks, vals[nf:]):
+                o[key] = bool(v)
+            self.exec_grep(
+                vals[0].strip(),
+                vals[1] if with_grep else "",
+                case=o["case"],
+                regex=o["regex"],
+                hidden=o["hidden"],
+                gitignore=o["gitignore"] and bool(shutil.which("rg")),
+            )
+
+        self.open_dialog(
+            title="Find text in files" if with_grep else "Find files",
+            labels=labels,
+            initials=initials,
+            buttons=["Find", "Cancel"],
+            action=run,
+            hist_keys=hist,
+            checks=[(label, o[key]) for key, label in checks],
+        )
+        if with_grep:
+            self.dlg_focus = 1  # straight to the text
+
+    def search_ticker(self, frame: int, found: int) -> bool:
+        """Spinner on the message line; True when ESC/Ctrl-C was pressed."""
         spinner = r"|/-\\"
         h, w = self.scr.getmaxyx()
-        y = h - 2
         attr = curses.color_pair(CP_CMDLINE)
         ch = spinner[frame % len(spinner)]
-        self.draw_string(0, y, f" searching {ch} (ESC to stop)", w, attr)
+        self.draw_string(
+            0, h - 2, f" searching {ch}  {found} found  (ESC to stop)", w, attr
+        )
         self.scr.refresh()
-        try:
-            key = self.scr.get_wch()
-            if isinstance(key, str):
-                key = ord(key)
-            if key == 27:
-                return True
-        except curses.error:
-            pass
-        return False
+        return self.poll_cancel()
 
-    def exec_grep(self) -> None:
-        search_str = "".join(self.grep_edit).strip()
-        file_pat = self.grep_file_pattern
+    def _grep_rg(
+        self,
+        base_dir: str,
+        file_pat: str,
+        text: str,
+        case: bool,
+        regex: bool,
+        hidden: bool,
+        gitignore: bool,
+    ) -> Iterator[str | None]:
+        """Relative paths from ripgrep; yields None while waiting so the
+        caller can update the spinner and check for ESC."""
+        cmd = ["rg", "--null", "--no-messages"]
+        if text:
+            cmd += ["-l", "-s" if case else "-i"]
+            if not regex:
+                cmd.append("-F")
+        else:
+            cmd.append("--files")
+        if hidden:
+            cmd += ["--hidden", "-g", "!.git"]
+        if not gitignore:
+            cmd.append("--no-ignore")
+        if file_pat and file_pat != "*":
+            cmd += ["-g", file_pat]
+        if text:
+            cmd += ["-e", text]
+        proc = subprocess.Popen(
+            cmd,
+            cwd=base_dir,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        pending = b""
+        try:
+            while True:
+                r, _, _ = select.select([fd], [], [], 0.1)
+                if not r:
+                    yield None
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                pending += chunk
+                *done, pending = pending.split(b"\0")
+                for path in done:
+                    name = os.fsdecode(path)
+                    yield name[2:] if name.startswith("./") else name
+                yield None
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+    def _grep_python(
+        self,
+        base_dir: str,
+        file_pat: str,
+        text: str,
+        case: bool,
+        regex: bool,
+        hidden: bool,
+    ) -> Iterator[str | None]:
+        """Pure Python search (no ripgrep). Skips binary files."""
+        if text and regex:
+            rx = re.compile(text.encode(), 0 if case else re.IGNORECASE)
+            match = lambda data: rx.search(data) is not None  # noqa: E731
+        elif text and case:
+            needle = text.encode()
+            match = lambda data: needle in data  # noqa: E731
+        elif text:
+            needle_l = text.lower()
+            match = (
+                lambda data: needle_l
+                in data.decode("utf-8", errors="ignore").lower()  # noqa: E731
+            )
+        last = 0.0
+        for dirpath, dirnames, filenames in os.walk(base_dir):
+            if not hidden:
+                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            now = time.monotonic()
+            if now - last >= 0.1:
+                last = now
+                yield None
+            for name in filenames:
+                if not hidden and name.startswith("."):
+                    continue
+                if file_pat and not fnmatch.fnmatch(name, file_pat):
+                    continue
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, base_dir)
+                if not text:
+                    yield rel
+                    continue
+                try:
+                    with open(full, "rb") as f:
+                        data = f.read()
+                except OSError:
+                    continue
+                if b"\x00" in data[:8192]:
+                    continue  # skip binary
+                if match(data):
+                    yield rel
+
+    def exec_grep(
+        self,
+        file_pat: str,
+        search_str: str,
+        case: bool = True,
+        regex: bool = False,
+        hidden: bool = False,
+        gitignore: bool = False,
+    ) -> None:
         p = self.panels[self.active]
         base_dir = p.path
-        self.grep_mode = 0
+        if search_str and regex:
+            try:
+                re.compile(search_str)
+            except re.error as e:
+                self.set_error(f"bad regular expression: {e}")
+                return
 
         gfs = GrepFS()
         gfs.base_dir = base_dir
@@ -5257,56 +7024,42 @@ class App:
         p.tagged = {}
         p.files = [VFile(name="..", file_type=FILE_TYPE_DIR)]
 
+        if shutil.which("rg"):
+            results = self._grep_rg(
+                base_dir, file_pat, search_str, case, regex, hidden, gitignore
+            )
+        else:
+            results = self._grep_python(
+                base_dir, file_pat, search_str, case, regex, hidden
+            )
         frame = 0
         last_spin = 0.0
         cancelled = False
-        self.scr.nodelay(True)
+        self.op_cancelled = False
         try:
-            for dirpath, dirnames, filenames in os.walk(base_dir):
-                # Skip hidden directories
-                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            for rel in results:
+                if rel is not None:
+                    gfs.add_path(rel)
                 now = time.monotonic()
                 if now - last_spin >= 0.1:
                     p.files = [
                         VFile(name="..", file_type=FILE_TYPE_DIR)
                     ] + gfs.results
                     self.draw()
-                    if self.spinner_check_esc(frame):
+                    if self.search_ticker(frame, len(gfs.results)):
                         cancelled = True
                         break
                     frame += 1
                     last_spin = now
-                for name in filenames:
-                    if file_pat and not fnmatch.fnmatch(name, file_pat):
-                        continue
-                    full = os.path.join(dirpath, name)
-                    rel = os.path.relpath(full, base_dir)
-                    if not search_str:
-                        gfs.add_path(rel)
-                        continue
-                    try:
-                        with open(full, "rb") as f:
-                            chunk = f.read(8192)
-                            if b"\x00" in chunk:
-                                continue  # skip binary
-                            text = chunk
-                            rest = f.read()
-                            if rest:
-                                text += rest
-                        content = text.decode("utf-8", errors="ignore")
-                        if self.grep_sensitive:
-                            if search_str in content:
-                                gfs.add_path(rel)
-                        else:
-                            if search_str.lower() in content.lower():
-                                gfs.add_path(rel)
-                    except (OSError, PermissionError):
-                        continue
         except Exception as e:
             self.set_error(error_text(e))
         finally:
-            self.scr.nodelay(False)
+            close = getattr(results, "close", None)
+            if close:
+                close()
+            self.op_cancelled = False
 
+        gfs.results.sort(key=lambda f: f.name)
         p.load_dir()
 
         if not gfs.results:
@@ -5320,6 +7073,8 @@ class App:
             self.set_error("no matches found")
         elif cancelled:
             self.set_error(f"search stopped, {len(gfs.results)} matches")
+        else:
+            self.set_error(f"{len(gfs.results)} matches")
 
     # -- Actions --
 
@@ -5366,27 +7121,40 @@ class App:
         self._ow_dir_cache = {}
         self._moving = is_move
         self._native_moved: set[str] = set()
-        if names is not None:
-            copied = self._copy_tagged(names, dest)
-            # Only delete sources that were fully copied (nothing
-            # skipped or failed inside them).
-            if is_move and not self.op_cancelled:
-                for name in copied:
-                    if self.op_cancelled:
-                        break
-                    if name not in self._native_moved:
-                        self.do_delete(name)
-        else:
-            ok = self.do_copy(src or "", dest)
-            if (
-                is_move
-                and ok
-                and not self.op_cancelled
-                and src not in self._native_moved
-            ):
-                self.do_delete(src or "")
-        self.finish_op()
-        self._moving = False
+        self.op_title = "Move" if is_move else "Copy"
+        copied: list[str] = []
+        try:
+            if names is not None:
+                copied = self._copy_tagged(names, dest)
+                # Only delete sources that were fully copied (nothing
+                # skipped or failed inside them).
+                if is_move and not self.op_cancelled:
+                    for name in copied:
+                        if self.op_cancelled:
+                            break
+                        if name not in self._native_moved:
+                            self.do_delete(name)
+            else:
+                ok = self.do_copy(src or "", dest)
+                if ok:
+                    copied = [src or ""]
+                if (
+                    is_move
+                    and ok
+                    and not self.op_cancelled
+                    and src not in self._native_moved
+                ):
+                    self.do_delete(src or "")
+        finally:
+            # Reload once at the end: listing a remote per file is slow.
+            for panel in self.panels:
+                panel.reload()
+            # Like mc: files that were copied are untagged.
+            src_panel = self.panels[self.active]
+            for name in copied:
+                src_panel.tagged.pop(name, None)
+            self.finish_op()
+            self._moving = False
 
     def do_copy(self, src: str, dest: str) -> bool:
         """Copy src to dest; returns True if fully copied (safe for a
@@ -5442,8 +7210,6 @@ class App:
                                 raise
                         else:
                             self._native_moved.add(src)
-                            self.panels[0].reload()
-                            self.panels[1].reload()
                             return True
             except Exception as e:
                 self.set_error(error_text(e))
@@ -5453,14 +7219,18 @@ class App:
             if isinstance(src_panel.fs, LocalFS)
             else False
         )
+        size = 0
         for f in src_panel.files:
             if f.name == src:
                 is_dir = f.is_dir()
+                size = f.size
                 break
         if is_dir:
             ok = self._copy_dir(src_panel.fs, src_path, dst_panel.fs, dest)
         else:
-            ok = self._copy_file(src_panel.fs, src_path, dst_panel.fs, dest)
+            ok = self._copy_file(
+                src_panel.fs, src_path, dst_panel.fs, dest, size
+            )
         if (
             ok
             and getattr(self, "_moving", False)
@@ -5472,8 +7242,6 @@ class App:
                 "cannot preserve all native metadata. Use a TAR archive."
             )
             ok = False
-        self.panels[0].reload()
-        self.panels[1].reload()
         return ok
 
     def _copy_file(
@@ -5482,6 +7250,7 @@ class App:
         src_path: str,
         dst_fs: VFS,
         dst_path: str,
+        size: int = 0,
     ) -> bool:
         if self.progress("Copying " + os.path.basename(src_path)):
             return False
@@ -5508,8 +7277,14 @@ class App:
                     os.unlink(staging)
                 dst_fs.write_symlink(target, metadata.link_target)
             else:
-                with src_fs.read_file(src_path) as inp:
-                    dst_fs.write_file(target, inp)
+                if not size and local_src is not None:
+                    with contextlib.suppress(OSError):
+                        size = os.path.getsize(local_src)
+                with (
+                    self.transfer("Copying", os.path.basename(src_path), size),
+                    src_fs.read_file(src_path) as inp,
+                ):
+                    dst_fs.write_file(target, ProgressReader(inp))
             if local_src is not None and isinstance(dst_fs, LocalFS):
                 copy_local_metadata(
                     local_src, target, metadata, copy_flags=False
@@ -5528,6 +7303,9 @@ class App:
                         os.lstat(local_src).st_flags,
                         follow_symlinks=False,
                     )
+        except OpCancelled:
+            self.op_cancelled = True
+            return False
         except Exception as e:
             self.set_error(error_text(e))
             return False
@@ -5576,7 +7354,9 @@ class App:
             if f.is_dir():
                 ok &= self._copy_dir(src_fs, child_src, dst_fs, child_dst)
             else:
-                ok &= self._copy_file(src_fs, child_src, dst_fs, child_dst)
+                ok &= self._copy_file(
+                    src_fs, child_src, dst_fs, child_dst, f.size
+                )
         try:
             local_src = src_fs.local_path(src_path)
             if local_src is not None and isinstance(dst_fs, LocalFS):
@@ -5662,7 +7442,7 @@ class App:
                 labels=[],
                 initials=[],
                 buttons=["Delete", "Cancel"],
-                action=lambda vals: self._do_remove_tagged(),
+                action=lambda vals: self._do_remove(names),
                 danger=True,
             )
         else:
@@ -5675,14 +7455,13 @@ class App:
                     labels=[],
                     initials=[],
                     buttons=["Delete", "Cancel"],
-                    action=lambda vals, n=name: self.do_delete(n),
+                    action=lambda vals, n=name: self._do_remove([n]),
                     danger=True,
                 )
 
-    def _do_remove_tagged(self) -> None:
-        p = self.panels[self.active]
-        names = [f.name for f in p.files if p.tagged.get(f.name)]
+    def _do_remove(self, names: list[str]) -> None:
         self.op_cancelled = False
+        self.op_title = "Delete"
         for n in names:
             if self.op_cancelled:
                 break
@@ -5790,24 +7569,11 @@ class App:
         self.show_prompt("rename to: ", f.name, do_it)
 
     def action_chdir(self, *paths: str) -> None:
+        p = self.panels[self.active]
         if paths:
-            path = expand_home(paths[0])
-            p = self.panels[self.active]
-            p.path = path
-            p.cursor = 0
-            p.offset = 0
-            p.load_dir()
-        else:
-
-            def do_it(path: str) -> None:
-                path = expand_home(path)
-                p = self.panels[self.active]
-                p.path = path
-                p.cursor = 0
-                p.offset = 0
-                p.load_dir()
-
-            self.show_prompt("chdir: ", self.panels[self.active].path, do_it)
+            p.chdir(paths[0])
+            return
+        self.show_prompt("chdir: ", p.local_dir(), lambda path: p.chdir(path))
 
     def action_sync_panels(self) -> None:
         """Change the inactive panel's directory to the active panel's."""
@@ -5887,18 +7653,82 @@ class App:
         self.add_menu("remote", items)
         self.menu_selector("remote")
 
-    def action_run(self, cmd: str, fire_and_forget: bool = False) -> None:
+    def action_run(
+        self,
+        cmd: str,
+        fire_and_forget: bool = False,
+        background: bool = False,
+    ) -> None:
+        """Expand macros in *cmd* and run it in the active panel's directory.
+
+        ``fire_and_forget`` runs it on the terminal (no ``less``);
+        ``background`` (or ``%&``) detaches it with no terminal output.
+        """
         p = self.panels[self.active]
         f = p.selected_file()
+        if f is not None and f.name == "..":
+            f = None
         is_remote = not isinstance(p.fs, LocalFS) and f
         uses_F = "%F" in cmd or "%~F" in cmd or "%X" in cmd or "%~X" in cmd
 
         if is_remote and uses_F:
             self._action_run_remote(cmd, p, f, fire_and_forget)
-        else:
-            expanded, background = self.expand_macro(cmd)
-            fire = fire_and_forget or background or is_interactive_cmd(expanded)
-            self.run_shell_cmd(expanded, fire)
+            return
+        expanded, bg = self.expand_macro(cmd)
+        if background or bg:
+            self.run_background(expanded)
+            return
+        fire = fire_and_forget or is_interactive_cmd(expanded)
+        self.run_shell_cmd(expanded, fire)
+
+    def shell_cwd(self) -> str:
+        """Local directory for shell commands: the panel's directory, or
+        the local directory a VFS (archive, remote) was entered from."""
+        p = self.panels[self.active]
+        if not p.stack and isinstance(p.fs, LocalFS):
+            return p.path
+        if p.stack:
+            return p.stack[0].path
+        return os.getcwd()
+
+    def run_background(self, cmd: str) -> None:
+        log.info("run background cmd=%s", cmd)
+        try:
+            subprocess.Popen(
+                [os.environ.get("SHELL", "sh"), "-c", cmd],
+                cwd=self.shell_cwd(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError as e:
+            self.set_error(error_text(e))
+            return
+        self.set_error(f"started in background: {cmd}")
+
+    def pause_after_run(self, rc: int) -> None:
+        """Wait for a key on the terminal after a command when ``pause`` in
+        xc.conf asks for it ("always", or "error" for a non-zero exit)."""
+        mode = conf_value("pause", "never")
+        if mode != "always" and not (mode == "error" and rc != 0):
+            return
+        sys.stdout.write(f"\n[exit code {rc}] press any key to return to xc...")
+        sys.stdout.flush()
+        fd = sys.stdin.fileno()
+        try:
+            old_attr = termios.tcgetattr(fd)
+        except termios.error:
+            return
+        try:
+            tty.setraw(fd)
+            os.read(fd, 64)
+        except OSError:
+            pass
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attr)
+        sys.stdout.write("\n")
+        sys.stdout.flush()
 
     def _action_run_remote(
         self,
@@ -5909,14 +7739,23 @@ class App:
     ) -> None:
         remote_path = p.vfs_path(f.name)
         _, ext = os.path.splitext(f.name)
-        self.show_progress(f"Downloading {f.name}...")
         try:
             metadata = p.fs.get_metadata(remote_path)
-            with p.fs.read_file(remote_path) as data:
-                content = data.read()
+            with (
+                self.transfer("Downloading", f.name, f.size),
+                p.fs.read_file(remote_path) as data,
+            ):
+                content = ProgressReader(data).read()
+        except OpCancelled:
+            self.op_cancelled = False
+            self.end_progress()
+            self.set_error("download cancelled")
+            return
         except Exception as e:
+            self.end_progress()
             self.set_error(f"download: {error_text(e)}")
             return
+        self.end_progress()
 
         tmp_fd, tmp_path = tempfile.mkstemp(suffix=ext, prefix="xc-")
         try:
@@ -5926,7 +7765,7 @@ class App:
             before = os.stat(tmp_path)
 
             # expand macros with tmp_path standing in for %F
-            expanded, background = self._expand_macro_with_path(cmd, tmp_path)
+            expanded, background = self.expand_macro(cmd, tmp_path)
             fire = fire_and_forget or background or is_interactive_cmd(expanded)
 
             curses.endwin()
@@ -5935,7 +7774,11 @@ class App:
                 shell = expanded
             else:
                 shell = f"{{ {expanded}; }} 2>&1 | less"
-            rc = subprocess.run([user_shell, "-c", shell]).returncode
+            rc = subprocess.run(
+                [user_shell, "-c", shell], cwd=self.shell_cwd()
+            ).returncode
+            if fire:
+                self.pause_after_run(rc)
             self.scr.refresh()
             curses.raw()
 
@@ -5947,15 +7790,24 @@ class App:
                 )
                 mode_changed = after.st_mode != before.st_mode
                 if content_changed:
-                    self.show_progress(f"Uploading {f.name}...")
-                    with open(tmp_path, "rb") as fh:
-                        p.fs.write_file(remote_path, fh)
+                    size = os.path.getsize(tmp_path)
+                    try:
+                        with (
+                            self.transfer("Uploading", f.name, size),
+                            open(tmp_path, "rb") as fh,
+                        ):
+                            p.fs.write_file(remote_path, ProgressReader(fh))
+                    finally:
+                        self.end_progress()
                 if (content_changed or mode_changed) and isinstance(
                     p.fs, SSHFS
                 ):
                     p.fs.set_metadata(remote_path, local_metadata(tmp_path))
             else:
                 self.set_error(f"error: exit code = {rc}")
+        except OpCancelled:
+            self.op_cancelled = False
+            self.set_error("upload cancelled; the remote file is unchanged")
         except Exception as e:
             self.set_error(error_text(e))
         finally:
@@ -5965,81 +7817,9 @@ class App:
                 pass
         p.reload()
 
-    def _expand_macro_with_path(
-        self,
-        cmd: str,
-        local_path: str,
-    ) -> tuple[str, bool]:
-        """Like expand_macro but %F/%X resolve to *local_path*."""
-        p = self.panels[self.active]
-        f = p.selected_file()
-        background = False
-        result: list[str] = []
-        runes = list(cmd)
-        i = 0
-        while i < len(runes):
-            if runes[i] != "%" or i + 1 >= len(runes):
-                result.append(runes[i])
-                i += 1
-                continue
-            i += 1
-            no_quote = False
-            if runes[i] == "~" and i + 1 < len(runes):
-                no_quote = True
-                i += 1
-            ch = runes[i]
-            i += 1
-            val = ""
-            if ch == "&":
-                background = True
-                continue
-            elif ch == "f":
-                val = f.name if f else ""
-            elif ch == "F":
-                val = local_path
-            elif ch == "x":
-                val = f.base_name() if f else ""
-            elif ch == "X":
-                base, _ = os.path.splitext(local_path)
-                val = base
-            elif ch == "m":
-                names = [ff.name for ff in p.files if p.tagged.get(ff.name)]
-                if no_quote:
-                    val = " ".join(names)
-                else:
-                    val = " ".join(shell_quote(n) for n in names)
-                result.append(val)
-                continue
-            elif ch == "M":
-                paths = [
-                    p.disk_path(ff.name)
-                    for ff in p.files
-                    if p.tagged.get(ff.name) and p.disk_path(ff.name)
-                ]
-                if no_quote:
-                    val = " ".join(paths)
-                else:
-                    val = " ".join(shell_quote(pp) for pp in paths)
-                result.append(val)
-                continue
-            elif ch == "d":
-                val = os.path.basename(p.path)
-            elif ch == "D":
-                val = p.path
-            else:
-                result.append("%")
-                result.append(ch)
-                continue
-            if no_quote:
-                result.append(val)
-            else:
-                result.append(shell_quote(val))
-        return "".join(result), background
-
     # -- Shell --
 
     def run_shell_cmd(self, cmd: str, fire_and_forget: bool) -> None:
-        p = self.panels[self.active]
         user_shell = os.environ.get("SHELL", "sh")
         log.info("runShellCmd cmd=%s fireAndForget=%s", cmd, fire_and_forget)
         self.do_save_state()
@@ -6049,12 +7829,16 @@ class App:
         curses.endwin()
 
         if fire_and_forget:
-            shell = f"cd {shell_quote(p.path)} && {cmd}"
+            shell = cmd
         else:
-            shell = f"cd {shell_quote(p.path)} && {{ {cmd}; }} 2>&1 | less"
+            shell = f"{{ {cmd}; }} 2>&1 | less"
 
         try:
-            rc = subprocess.run([user_shell, "-c", shell]).returncode
+            rc = subprocess.run(
+                [user_shell, "-c", shell], cwd=self.shell_cwd()
+            ).returncode
+            if fire_and_forget:
+                self.pause_after_run(rc)
             if rc != 0:
                 self.err_msg = f"error: exit code = {rc}"
         except Exception as e:
@@ -6063,7 +7847,15 @@ class App:
         # Resume curses
         self.scr.refresh()
         curses.raw()
-        p.reload()
+        self.reload_after_command()
+
+    def reload_after_command(self) -> None:
+        """A command may change either directory: reload the active panel
+        and the other one too when it is a plain local directory (remote
+        listings are slow, so those wait for Ctrl-L)."""
+        for i, p in enumerate(self.panels):
+            if i == self.active or (not p.stack and isinstance(p.fs, LocalFS)):
+                p.reload()
 
     def run_assoc(self, cmd: str, fire_and_forget: bool) -> None:
         # Through action_run so %F on a remote file uses a temp copy.
@@ -6076,22 +7868,30 @@ class App:
         self.add_cmd_history(cmd)
         self.cmd_hist_mode = False
         self.cmd_hist_idx = -1
+        self.cmd_search = None
         mode = self.cmd_mode
         self.cmd_mode = 0
         self.cmd_line = []
         self.cmd_cursor = 0
 
-        fire_and_forget = cmd.endswith("&")
-        if fire_and_forget:
-            cmd = cmd[:-1].strip()
-        elif mode == 1:
-            fire_and_forget = True
-        else:
-            fire_and_forget = is_interactive_cmd(cmd)
-        self.run_shell_cmd(cmd, fire_and_forget)
+        # A trailing "&" (not "&&") runs the command in the background.
+        background = cmd.endswith("&") and not cmd.endswith("&&")
+        if background:
+            cmd = cmd[:-1].rstrip()
+        # ";" runs on the terminal, ":" pipes the output through less.
+        self.action_run(cmd, fire_and_forget=mode == 1, background=background)
 
     def calc_selected_dir_sizes(self) -> None:
         p = self.panels[self.active]
+
+        last = [0.0]
+
+        def cancelled() -> bool:
+            now = time.monotonic()
+            if now - last[0] < 0.1:
+                return False
+            last[0] = now
+            return self.poll_cancel()
 
         def calc_for(f: VFile | None) -> None:
             if not f or not f.is_dir() or f.name == "..":
@@ -6099,15 +7899,20 @@ class App:
             dp = p.disk_path(f.name)
             if not dp:
                 return
-            self.show_progress(f"Calculating size of {f.name}...")
-            p.dir_sizes[f.name] = calc_dir_size(dp)
+            self.op_title = "Directory size"
+            self.progress(f"Calculating size of {f.name}...")
+            p.dir_sizes[f.name] = calc_dir_size(dp, cancelled)
 
-        if p.tagged:
-            for f in p.files:
-                if p.tagged.get(f.name):
-                    calc_for(f)
-        else:
-            calc_for(p.selected_file())
+        try:
+            if p.tagged:
+                for f in p.files:
+                    if p.tagged.get(f.name):
+                        calc_for(f)
+            else:
+                calc_for(p.selected_file())
+        except OpCancelled:
+            self.op_cancelled = True
+        self.finish_op()
 
     # -- Input history --
 
@@ -6159,52 +7964,40 @@ class App:
             pass
 
     def draw(self) -> None:
+        """Turbo Vision style screen: menu bar, two framed panels, the
+        command/message line and the function key bar."""
         self.scr.erase()
         self.cursor_pos = None
         h, w = self.scr.getmaxyx()
         panel_w = w // 2
-        panel_h = h - 3
+        panel_h = max(h - 3, 3)
 
-        self.draw_panel(
-            0,
-            0,
-            panel_w,
-            panel_h,
-            self.panels[0],
-            self.active == 0,
-        )
-        self.draw_panel(
-            panel_w,
-            0,
-            w - panel_w,
-            panel_h,
-            self.panels[1],
-            self.active == 1,
-        )
-        # Version in top-right corner (keep corner char + char before it)
-        ver = " " + VERSION + " "
-        vx = w - 2 - len(ver)
-        if vx > panel_w + 1:
-            attr_border = curses.color_pair(CP_BORDER)
-            for i, ch in enumerate(ver):
-                self.set_cell(vx + i, 0, ch, attr_border)
-
-        self.draw_status_line(0, h - 3, w)
+        self.draw_menu_bar(w)
+        for side in (0, 1):
+            x = 0 if side == 0 else panel_w
+            pw = panel_w if side == 0 else w - panel_w
+            self.draw_panel(
+                x, 1, pw, panel_h, self.panels[side], self.active == side
+            )
         self.draw_cmd_line(0, h - 2, w)
-        self.draw_err_line(0, h - 1, w)
+        self.draw_key_bar(h - 1, w)
 
-        if self.menu_active:
-            self.draw_menu()
         if self.cmd_hist_mode:
             self.draw_cmd_history(w, h)
-        if self.help_mode:
-            self.draw_help()
+        if self.cmd_completions:
+            self.draw_completions(w, h)
         if self.proc_mode:
             self.draw_proc_modal()
         if self.path_mode:
             self.draw_path_modal()
         if self.envv_mode:
             self.draw_env_modal()
+        if self.menu_active:
+            self.draw_menus()
+        if self.help_mode:
+            self.draw_help()
+        if self.progress_info:
+            self.draw_progress()
         if self.dlg_active:
             self.draw_dialog()
 
@@ -6217,6 +8010,109 @@ class App:
         else:
             curses.curs_set(0)
 
+    def draw_hotkey_text(
+        self, x: int, y: int, text: str, attr: int, key_attr: int
+    ) -> None:
+        """Draw text with its first character in the hotkey color."""
+        if not text:
+            return
+        self.safe_addstr(y, x, text[0], key_attr)
+        self.safe_addstr(y, x + 1, text[1:], attr)
+
+    def draw_menu_bar(self, w: int) -> None:
+        attr = curses.color_pair(CP_MENU)
+        attr_key = curses.color_pair(CP_HOTKEY)
+        attr_sel = curses.color_pair(CP_MENUSEL)
+        attr_selkey = curses.color_pair(CP_MENUKEYSEL)
+        self.draw_string(0, 0, "", w, attr)
+        for i, ((title, _), x) in enumerate(
+            zip(self.MENU_BAR, self.menu_bar_positions())
+        ):
+            if x + len(title) + 1 >= w:
+                break
+            if i == self.menu_bar:
+                self.draw_string(x - 1, 0, "", len(title) + 2, attr_sel)
+                self.draw_hotkey_text(x, 0, title, attr_sel, attr_selkey)
+            else:
+                self.draw_hotkey_text(x, 0, title, attr, attr_key)
+        right = f"xc {VERSION} "
+        x = w - len(right)
+        if x > self.menu_bar_positions()[-1] + 8:
+            self.safe_addstr(0, x, right, attr)
+
+    def key_bar_items(self) -> list[tuple[str, str]]:
+        """(key name, label) for F1..F10 from the effective key table."""
+        items = []
+        for n in range(1, 11):
+            target = self.key_specs.get(f"F{n}", "")
+            if target in self.actions:
+                b = self.actions[target]
+                label = b.short or b.label.split()[0].capitalize()
+            elif target.startswith("menu:"):
+                label = target[5:].capitalize()
+            elif target:
+                label = "Cmd"
+            else:
+                label = ""
+            items.append((str(n), label))
+        return items
+
+    def draw_key_bar(self, y: int, w: int) -> None:
+        """Function key bar: "F1 Help  F2 User ..." (Turbo Vision status
+        line), or mc-style numbered slots when the line is too narrow."""
+        attr_num = curses.color_pair(CP_KEYNUM)
+        attr_label = curses.color_pair(CP_KEYLABEL)
+        items = self.key_bar_items()
+        self.draw_string(0, y, "", w, attr_label)
+        wide = sum(len(f" F{n} {label} ") for n, label in items)
+        if wide <= w:
+            x = 0
+            for n, label in items:
+                self.safe_addstr(y, x, f" F{n}", attr_num)
+                x += len(n) + 2
+                self.safe_addstr(y, x, f" {label} ", attr_label)
+                x += len(label) + 2
+            return
+        slot = max(w // len(items), 3)
+        for i, (n, label) in enumerate(items):
+            x = i * slot
+            self.safe_addstr(y, x, n, attr_num)
+            self.draw_string(x + len(n), y, label, slot - len(n), attr_label)
+
+    FRAME_DOUBLE = {
+        "tl": "╔",
+        "tr": "╗",
+        "bl": "╚",
+        "br": "╝",
+        "h": "═",
+        "v": "║",
+        "ml": "╟",
+        "mr": "╢",
+        "ct": "╤",
+        "cb": "┴",
+        "cbb": "╧",
+    }
+    FRAME_SINGLE = {
+        "tl": "┌",
+        "tr": "┐",
+        "bl": "└",
+        "br": "┘",
+        "h": "─",
+        "v": "│",
+        "ml": "├",
+        "mr": "┤",
+        "ct": "┬",
+        "cb": "┴",
+        "cbb": "┴",
+    }
+
+    def panel_columns(self, p: Panel, inner_w: int) -> list[int]:
+        """Column separator offsets inside a panel (see render_file)."""
+        if isinstance(p.fs, GrepFS) or inner_w < 32:
+            return []
+        c1 = 1 + (inner_w - 23)
+        return [c1, c1 + 7]
+
     def draw_panel(
         self,
         x: int,
@@ -6226,86 +8122,156 @@ class App:
         p: Panel,
         active: bool,
     ) -> None:
-        if w < 4 or h < 3:
+        if w < 8 or h < 6:
             return
         inner_w = w - 2
-        visible_rows = h - 2
-        p.adjust_offset(visible_rows)
+        rows = h - 5  # frame, header, separator, info line, frame
+        p.visible_rows = rows
+        p.adjust_offset(rows)
+        p.screen = (x, y, w, h)
 
+        fr = self.FRAME_DOUBLE if active else self.FRAME_SINGLE
         attr_border = curses.color_pair(CP_BORDER)
+        if active:
+            attr_border |= curses.A_BOLD
         attr_def = curses.color_pair(CP_DEF)
         attr_dir = curses.color_pair(CP_DIR) | curses.A_BOLD
         attr_cursor = curses.color_pair(CP_CURSOR)
         attr_tagged = curses.color_pair(CP_TAGGED)
         attr_dim = curses.color_pair(CP_DIM) | curses.A_DIM
+        attr_header = curses.color_pair(CP_HEADER) | curses.A_BOLD
+        cols = self.panel_columns(p, inner_w)
 
-        if active:
-            attr_border |= curses.A_BOLD
-        ul, ur = curses.ACS_ULCORNER, curses.ACS_URCORNER
-        ll, lr = curses.ACS_LLCORNER, curses.ACS_LRCORNER
-        hline, vline = curses.ACS_HLINE, curses.ACS_VLINE
+        # Frame
+        top, sep_y, bottom = y, y + h - 3, y + h - 1
+        self.safe_addstr(
+            top, x, fr["tl"] + fr["h"] * inner_w + fr["tr"], attr_border
+        )
+        for row_y in range(top + 1, bottom):
+            self.safe_addstr(row_y, x, fr["v"], attr_border)
+            self.safe_addstr(row_y, x + w - 1, fr["v"], attr_border)
+        self.safe_addstr(
+            sep_y, x, fr["ml"] + "─" * inner_w + fr["mr"], attr_border
+        )
+        self.safe_addstr(
+            bottom, x, fr["bl"] + fr["h"] * inner_w + fr["br"], attr_border
+        )
 
-        # Top border with path
-        self.set_cell(x, y, ul, attr_border)
-        self.set_cell(x + w - 1, y, ur, attr_border)
-        display_path = shorten_home(p.display_path())
-        title = " " + display_path + " "
-        attr_title = attr_cursor if active else attr_border
-        for i in range(1, w - 1):
-            idx = i - 1
-            if idx < len(title):
-                self.set_cell(x + i, y, title[idx], attr_title)
-            else:
-                self.set_cell(x + i, y, hline, attr_border)
+        for c in cols:  # column junctions under the title
+            self.safe_addstr(top, x + 1 + c, fr["ct"], attr_border)
+
+        # Title: the path (and filter), centered like a Turbo Vision window.
+        title = shorten_home(p.display_path())
+        if p.filter:
+            title += f" [{p.filter}]"
+        title = " " + title + " "
+        if text_width(title) > inner_w - 2:
+            title = " …" + take_width_end(title, max(inner_w - 4, 1))
+        tx = x + (w - text_width(title)) // 2
+        self.safe_addstr(top, tx, title, attr_cursor if active else attr_border)
+
+        # Column header
+        hy = y + 1
+        self.draw_string(x + 1, hy, "", inner_w, attr_def)
+        arrow = "↓" if p.sort_reverse else "↑"
+        if cols:
+            heads = [
+                (
+                    "Name"
+                    + (
+                        f" ext{arrow}"
+                        if p.sort_mode == "ext"
+                        else arrow if p.sort_mode == "name" else ""
+                    ),
+                    0,
+                    cols[0],
+                ),
+                (
+                    "Size" + (arrow if p.sort_mode == "size" else ""),
+                    cols[0] + 1,
+                    6,
+                ),
+                (
+                    "Modified" + (arrow if p.sort_mode == "time" else ""),
+                    cols[1] + 1,
+                    inner_w - cols[1] - 1,
+                ),
+            ]
+            for text, cx, cw in heads:
+                hx = x + 1 + cx + max((cw - len(text)) // 2, 0)
+                self.safe_addstr(hy, hx, text[:cw], attr_header)
+        else:
+            text = "Name"
+            self.safe_addstr(
+                hy, x + 1 + (inner_w - len(text)) // 2, text, attr_header
+            )
 
         # File rows
-        for row in range(visible_rows):
+        for row in range(rows):
             file_idx = p.offset + row
-            row_y = y + 1 + row
-            self.set_cell(x, row_y, vline, attr_border)
-            self.set_cell(x + w - 1, row_y, vline, attr_border)
-
-            if file_idx < len(p.files):
-                f = p.files[file_idx]
-                if isinstance(p.fs, GrepFS) and f.name != "..":
-                    line = render_grep_result(f, inner_w)
-                else:
-                    dir_size = p.dir_sizes.get(f.name, -1)
-                    line = render_file(f, inner_w, dir_size)
-                tagged = p.tagged.get(f.name, False)
-                if tagged:
-                    chars = list(line)
-                    if chars:
-                        chars[0] = "+"
-                        line = "".join(chars)
-
-                dimmed = is_dimmed(f.name)
-                if file_idx == p.cursor and active:
-                    style = attr_cursor
-                elif tagged:
-                    style = attr_tagged
-                elif file_idx == p.cursor:
-                    style = attr_def
-                elif dimmed:
-                    style = attr_dim
-                elif f.is_dir():
-                    style = attr_dir
-                else:
-                    ext = os.path.splitext(f.name)[1].lower()
-                    ext_cp = NAME_COLORS.get(f.name) or EXT_COLORS.get(ext)
-                    if ext_cp:
-                        style = curses.color_pair(ext_cp)
-                    elif f.name.lower().startswith(".env"):
-                        style = curses.color_pair(CP_EXT_ENV)
-                    else:
-                        style = attr_def
-                self.draw_string(x + 1, row_y, line, inner_w, style)
-            else:
+            row_y = y + 2 + row
+            if file_idx >= len(p.files):
                 self.draw_string(x + 1, row_y, "", inner_w, attr_def)
+                continue
+            f = p.files[file_idx]
+            if isinstance(p.fs, GrepFS) and f.name != "..":
+                line = render_grep_result(f, inner_w)
+            else:
+                line = render_file(f, inner_w, p.dir_sizes.get(f.name, -1))
+            tagged = p.tagged.get(f.name, False)
+            if tagged and line:
+                line = "+" + line[1:]
+            if file_idx == p.cursor and active:
+                style = attr_cursor
+            elif tagged:
+                style = attr_tagged
+            elif is_dimmed(f.name):
+                style = attr_dim
+            elif f.is_dir():
+                style = attr_dir
+            else:
+                ext = os.path.splitext(f.name)[1].lower()
+                ext_cp = NAME_COLORS.get(f.name) or EXT_COLORS.get(ext)
+                if ext_cp:
+                    style = curses.color_pair(ext_cp)
+                elif f.name.lower().startswith(".env"):
+                    style = curses.color_pair(CP_EXT_ENV)
+                else:
+                    style = attr_def
+            self.draw_string(x + 1, row_y, line, inner_w, style)
 
-        # Bottom border
-        bottom_y = y + h - 1
-        counter = f"[{p.cursor}/{len(p.files)}]"
+        # Column separators, joined to the frame like an mc/TV list.
+        for c in cols:
+            cx = x + 1 + c
+            for row_y in range(y + 1, sep_y):
+                cur_row = p.offset + row_y - (y + 2)
+                on_cursor = row_y >= y + 2 and cur_row == p.cursor and active
+                self.safe_addstr(
+                    row_y, cx, "│", attr_cursor if on_cursor else attr_border
+                )
+            self.safe_addstr(sep_y, cx, "┴", attr_border)
+
+        # Scroll bar on the right frame
+        n = len(p.files)
+        if n > rows and rows >= 3:
+            attr_sb = curses.color_pair(CP_SCROLL)
+            sx = x + w - 1
+            first, last = y + 2, y + 1 + rows
+            self.safe_addstr(first, sx, "▲", attr_sb)
+            self.safe_addstr(last, sx, "▼", attr_sb)
+            track = rows - 2
+            for i in range(track):
+                self.safe_addstr(first + 1 + i, sx, "░", attr_sb)
+            if track > 0:
+                pos = round((track - 1) * p.cursor / max(n - 1, 1))
+                self.safe_addstr(first + 1 + pos, sx, "■", attr_sb)
+
+        # Mini status: the file under this panel's cursor
+        self.draw_file_info(p, x + 1, sep_y + 1, inner_w, attr_def)
+
+        # Bottom frame: position, then tagged size or free space
+        counter = f" {p.cursor}/{max(len(p.files) - 1, 0)} "
+        self.safe_addstr(bottom, x + 2, counter, attr_border)
         suffix = ""
         if p.tagged:
             tag_total = 0
@@ -6313,262 +8279,404 @@ class App:
                 if not p.tagged.get(f.name):
                     continue
                 if f.is_dir():
-                    ds = p.dir_sizes.get(f.name)
-                    if ds is not None:
-                        tag_total += ds
+                    tag_total += max(p.dir_sizes.get(f.name, 0), 0)
                 else:
                     tag_total += f.size
-            suffix = f" selected {format_size(tag_total)} "
-        elif active:
+            suffix = f" {len(p.tagged)} tagged, {format_size(tag_total)} "
+        elif active and not p.stack and isinstance(p.fs, LocalFS):
             try:
                 st = os.statvfs(p.path)
-                disk_total = st.f_blocks * st.f_frsize
-                disk_free = st.f_bavail * st.f_frsize
-                if disk_total > 0:
-                    free_pct = disk_free / disk_total * 100
-                    suffix = f" {format_size(disk_free)} / {format_size(disk_total)} ({free_pct:.0f}%) "
+                total = st.f_blocks * st.f_frsize
+                free = st.f_bavail * st.f_frsize
+                if total > 0:
+                    suffix = (
+                        f" {format_size(free)} free of {format_size(total)}"
+                        f" ({free / total * 100:.0f}%) "
+                    )
             except OSError:
                 pass
+        if suffix and len(counter) + len(suffix) + 4 < w:
+            style = attr_tagged | curses.A_BOLD if p.tagged else attr_border
+            self.safe_addstr(bottom, x + w - 2 - len(suffix), suffix, style)
 
-        suffix_start = w - 1 - len(suffix)
-        for i in range(w):
-            if i < len(counter):
-                self.set_cell(x + i, bottom_y, counter[i], attr_border)
-            elif suffix and suffix_start <= i < suffix_start + len(suffix):
-                self.set_cell(
-                    x + i,
-                    bottom_y,
-                    suffix[i - suffix_start],
-                    attr_border,
-                )
-            elif i == w - 1:
-                self.set_cell(x + i, bottom_y, lr, attr_border)
-            else:
-                self.set_cell(x + i, bottom_y, hline, attr_border)
-
-    def draw_status_line(self, x: int, y: int, w: int) -> None:
-        attr = curses.color_pair(CP_STATUS)
-        p = self.panels[self.active]
+    def draw_file_info(
+        self, p: Panel, x: int, y: int, w: int, attr: int
+    ) -> None:
         f = p.selected_file()
         if not f:
             self.draw_string(x, y, "", w, attr)
             return
-        parts = []
+        text = ""
         dp = p.disk_path(f.name)
         if dp:
             try:
                 info = os.lstat(dp)
-                mode = stat.filemode(info.st_mode)
-                nlinks = info.st_nlink
                 dt = datetime.fromtimestamp(info.st_mtime).strftime(
-                    "%Y-%m-%d %H:%M:%S"
+                    "%Y-%m-%d %H:%M"
                 )
-                prefix = f"{mode} {nlinks} {info.st_size} {dt} "
-                avail = w - len(prefix)
-                name = shorten_name(f.name, max(avail, 1))
-                parts.append(prefix + name)
+                prefix = f"{stat.filemode(info.st_mode)} {info.st_size:,} {dt} "
+                text = prefix + shorten_name(f.name, max(w - len(prefix), 1))
             except OSError:
-                pass
+                text = f.name
         else:
-            type_str = "dir" if f.is_dir() else "file"
+            kind = "dir" if f.is_dir() else "file"
             if f.is_hardlink():
-                type_str = "hard link"
+                kind = "hard link"
             dt = (
-                datetime.fromtimestamp(f.mod_time).strftime("%Y-%m-%d %H:%M:%S")
+                datetime.fromtimestamp(f.mod_time).strftime("%Y-%m-%d %H:%M")
                 if f.mod_time
                 else ""
             )
-            prefix = f"{type_str} {format_size(f.size)} {dt} "
-            avail = w - len(prefix)
-            name = shorten_name(f.name, max(avail, 1))
-            parts.append(prefix + name)
-        self.draw_string(x, y, " ".join(parts), w, attr)
+            prefix = f"{kind} {format_size(f.size)} {dt} "
+            text = prefix + shorten_name(f.name, max(w - len(prefix), 1))
+        self.draw_string(x, y, text, w, attr)
 
     def draw_cmd_line(self, x: int, y: int, w: int) -> None:
         attr = curses.color_pair(CP_CMDLINE)
-        if self.grep_mode > 0:
-            if self.grep_mode == 1:
-                prompt = "search "
-            else:
-                pat = self.grep_file_pattern or "*"
-                prompt = f"search {pat} grep for "
-            pw = len(prompt)
-            self.draw_string(x, y, prompt, pw, attr)
-            edit_w = w - pw
-            text = "".join(self.grep_edit)
-            self.draw_string(x + pw, y, text, edit_w, attr)
-            self.cursor_pos = (y, x + pw + self.grep_cursor)
-            return
-
         if self.search_mode:
-            prompt = "/ "
-            pw = 2
-            self.draw_string(x, y, prompt, pw, attr)
-            edit_w = w - pw
-            text = "".join(self.search_query)
-            self.draw_string(x + pw, y, text, edit_w, attr)
-            self.cursor_pos = (y, x + pw + len(self.search_query))
+            q = "".join(self.search_query)
+            matches = self.search_matches()
+            p = self.panels[self.active]
+            info = ""
+            if q:
+                if matches:
+                    pos = (
+                        matches.index(p.cursor) + 1
+                        if p.cursor in matches
+                        else 0
+                    )
+                    info = f"   {pos}/{len(matches)}" + (
+                        "  Ctrl-S/↓ next, Ctrl-R/↑ previous"
+                        if len(matches) > 1
+                        else ""
+                    )
+                else:
+                    info = "   no match"
+            prompt = "Quick search: "
+            self.draw_string(x, y, prompt + q + info, w, attr)
+            self.cursor_pos = (y, x + len(prompt) + text_width(q))
             return
 
         if self.cmd_mode == 0:
-            self.draw_string(x, y, "", w, attr)
+            if self.err_msg:
+                self.draw_string(
+                    x,
+                    y,
+                    self.err_msg,
+                    w,
+                    curses.color_pair(CP_ERR) | curses.A_BOLD,
+                )
+            else:
+                self.draw_string(x, y, "", w, attr)
             return
 
-        prompt = "> " if self.cmd_mode == 1 else "] "
-        pw = 2
-        self.draw_string(x, y, prompt, pw, attr)
-        edit_w = w - pw
+        if self.cmd_search is not None:
+            state = "failed " if self.cmd_search_failed else ""
+            prompt = f"({state}reverse-i-search)`{''.join(self.cmd_search)}': "
+        else:
+            where = shorten_home(self.shell_cwd())
+            if len(where) > w // 3:
+                where = "…" + where[-(w // 3) :]
+            prompt = where + ("> " if self.cmd_mode == 1 else "] ")
+        pw = text_width(prompt)
+        self.draw_string(x, y, prompt, pw, attr | curses.A_BOLD)
+        edit_w = max(w - pw, 1)
         view_offset = 0
         if self.cmd_cursor > edit_w - 1:
             view_offset = self.cmd_cursor - edit_w + 1
-        end = view_offset + edit_w
-        if end > len(self.cmd_line):
-            end = len(self.cmd_line)
-        visible = "".join(self.cmd_line[view_offset:end])
+        visible = "".join(self.cmd_line[view_offset : view_offset + edit_w])
         self.draw_string(x + pw, y, visible, edit_w, attr)
         self.cursor_pos = (y, x + pw + self.cmd_cursor - view_offset)
 
-    def draw_err_line(self, x: int, y: int, w: int) -> None:
-        if self.err_msg:
-            attr = curses.color_pair(CP_ERR) | curses.A_BOLD
-        else:
-            attr = curses.color_pair(CP_CMDLINE)
-        self.draw_string(x, y, self.err_msg, w, attr)
+    def draw_completions(self, screen_w: int, screen_h: int) -> None:
+        """Tab completion candidates above the command line."""
+        names = self.cmd_completions
+        colw = min(max(text_width(n) for n in names) + 2, screen_w)
+        ncols = max(screen_w // colw, 1)
+        rows = [names[i : i + ncols] for i in range(0, len(names), ncols)]
+        more = 0
+        if len(rows) > 8:
+            more = len(names) - 7 * ncols
+            rows = rows[:7]
+        lines = [
+            "".join(n + " " * (colw - text_width(n)) for n in r) for r in rows
+        ]
+        if more:
+            lines.append(f"... {more} more")
+        attr = curses.color_pair(CP_MENU)
+        y0 = screen_h - 2 - len(lines)
+        for i, line in enumerate(lines):
+            self.draw_string(0, y0 + i, " " + line, screen_w, attr)
 
-    def draw_menu(self) -> None:
-        menu = self.menus.get(self.menu_active)
-        if not menu:
-            return
+    def menu_geometry(
+        self, menu: Menu, anchor: tuple[int, int] | None
+    ) -> tuple[int, int, int, int, int]:
+        """(x, y, width, height, visible rows) of a drop-down menu box."""
         h, w = self.scr.getmaxyx()
-        panel_w = w // 2
-        panel_h = h - 3
-        panel_x = 0
-        pw = panel_w
-        if self.active == 1:
-            panel_x = panel_w
-            pw = w - panel_w
-        inner_w = pw - 2
-        max_menu_h = min(10, panel_h - 2)
-        visible_h = min(len(menu.items), max_menu_h)
-        if self.menu_cursor < self.menu_offset:
-            self.menu_offset = self.menu_cursor
-        if self.menu_cursor >= self.menu_offset + visible_h:
-            self.menu_offset = self.menu_cursor - visible_h + 1
-        menu_start_y = panel_h - 1 - visible_h
-        attr_menu = curses.color_pair(CP_MENU)
+        label_w = max((text_width(i.label) for i in menu.items), default=1)
+        hints = [self.menu_hint(i) for i in menu.items]
+        hint_w = max((len(x) for x in hints), default=0)
+        inner = 1 + 1 + 1 + 2 + label_w + (2 + hint_w if hint_w else 0) + 1
+        box_w = min(inner + 2, w - 2)
+        visible = max(min(len(menu.items), h - 5), 1)
+        box_h = visible + 2
+        if anchor is None:
+            p = self.panels[self.active]
+            px, py, _, _ = getattr(p, "screen", (0, 1, w, h))
+            anchor = (px + 4, py + 3 + p.cursor - p.offset)
+        x, y = anchor
+        x = max(0, min(x, w - box_w - 2))
+        if y + box_h > h - 1:
+            y = max(1, h - 1 - box_h)
+        return x, y, box_w, box_h, visible
+
+    def menu_hint(self, item: MenuItem) -> str:
+        """The key of the item's action (e.g. F5), unless it is the item's
+        own letter."""
+        if not item.hint:
+            return ""
+        keys = [k for k in self.keys_for(item.hint) if k != item.key]
+        return keys[0] if keys else ""
+
+    def draw_menu_box(
+        self,
+        menu: Menu,
+        anchor: tuple[int, int] | None,
+        cursor: int,
+        offset: int,
+        current: bool,
+    ) -> tuple[int, int, int, int, int]:
+        x0, y0, box_w, box_h, visible = self.menu_geometry(menu, anchor)
+        if cursor < offset:
+            offset = cursor
+        if cursor >= offset + visible:
+            offset = cursor - visible + 1
+        if current:
+            self.menu_offset = offset
+        attr = curses.color_pair(CP_MENU)
+        attr_key = curses.color_pair(CP_HOTKEY)
         attr_sel = curses.color_pair(CP_MENUSEL)
-        for i in range(visible_h):
-            idx = self.menu_offset + i
-            row_y = menu_start_y + i
+        attr_selkey = curses.color_pair(CP_MENUKEYSEL)
+        self._draw_box(x0, y0, box_w, box_h, "", attr, double=False)
+        attr_frame = curses.color_pair(CP_FRAME)  # as _draw_box's frame
+        self._draw_shadow(x0, y0, box_w, box_h)
+        inner_w = box_w - 2
+        for i in range(visible):
+            idx = offset + i
             if idx >= len(menu.items):
                 break
             item = menu.items[idx]
-            line = f" {item.key}  {item.label}"
-            style = attr_sel if idx == self.menu_cursor else attr_menu
-            self.draw_string(panel_x + 1, row_y, line, inner_w, style)
+            ry = y0 + 1 + i
+            if item.label == "-":
+                self.safe_addstr(ry, x0, "├" + "─" * inner_w + "┤", attr_frame)
+                continue
+            sel = idx == cursor
+            a, ak = (attr_sel, attr_selkey) if sel else (attr, attr_key)
+            self.draw_string(x0 + 1, ry, "", inner_w, a)
+            self.safe_addstr(ry, x0 + 2, "✓" if item.checked else " ", a)
+            self.safe_addstr(ry, x0 + 3, item.key or " ", ak)
+            label = take_width(item.label, max(inner_w - 6, 1))
+            self.safe_addstr(ry, x0 + 6, label, a)
+            hint = "►" if item.submenu else self.menu_hint(item)
+            if hint and len(hint) + text_width(label) + 7 < inner_w:
+                self.safe_addstr(ry, x0 + box_w - 2 - len(hint), hint, a)
+        if len(menu.items) > visible:
+            if offset > 0:
+                self.safe_addstr(y0, x0 + box_w - 3, "▲", attr_frame)
+            if offset + visible < len(menu.items):
+                self.safe_addstr(
+                    y0 + box_h - 1, x0 + box_w - 3, "▼", attr_frame
+                )
+        return x0, y0, box_w, box_h, visible
+
+    def draw_menus(self) -> None:
+        for st in self.menu_stack:
+            menu = self.menus.get(st.name)
+            if menu and menu.items:
+                self.draw_menu_box(menu, st.anchor, st.cursor, st.offset, False)
+        menu = self.menus.get(self.menu_active)
+        if menu and menu.items:
+            x0, y0, bw, bh, _ = self.draw_menu_box(
+                menu,
+                self.menu_anchor,
+                self.menu_cursor,
+                self.menu_offset,
+                True,
+            )
+            self.menu_box = (x0, y0, bw, bh)
 
     def draw_cmd_history(self, screen_w: int, screen_h: int) -> None:
         if not self.cmd_history:
             return
         total = len(self.cmd_history)
-        visible_h = min(5, total)
+        visible_h = min(8, total)
         cmd_y = screen_h - 2
         if self.cmd_hist_idx < self.cmd_hist_offset:
             self.cmd_hist_offset = self.cmd_hist_idx
         if self.cmd_hist_idx >= self.cmd_hist_offset + visible_h:
             self.cmd_hist_offset = self.cmd_hist_idx - visible_h + 1
-        attr = curses.color_pair(CP_CMDLINE)
-        attr_sel = curses.color_pair(CP_CURSOR)
+        box_w = min(
+            max(text_width(c) for c in self.cmd_history) + 4, screen_w - 2
+        )
+        box_w = max(box_w, 24)
+        y0 = cmd_y - visible_h - 2
+        self._draw_box(0, y0, box_w, visible_h + 2, " History ")
+        attr = curses.color_pair(CP_MENU)
+        attr_sel = curses.color_pair(CP_MENUSEL)
         for i in range(visible_h):
             idx = self.cmd_hist_offset + i
             if idx >= total:
                 break
-            row_y = cmd_y - visible_h + i
-            if row_y < 0:
-                continue
             style = attr_sel if idx == self.cmd_hist_idx else attr
             self.draw_string(
-                0, row_y, " " + self.cmd_history[idx], screen_w, style
+                1, y0 + 1 + i, " " + self.cmd_history[idx], box_w - 2, style
             )
 
-    def draw_help(self) -> None:
-        columns = [
-            [
-                "Navigation",
-                "  ↑/↓  j        move cursor",
-                "  Enter         enter directory / open file",
-                "  Backspace     go to parent directory",
-                "  Tab           switch panel",
-                "  =             other panel to this directory",
-                "  PgUp/PgDn     page up / page down",
-                "  Home/End      first / last file",
-                "  Space         tag file",
-                "  +/_           tag all / untag all",
-                "",
-                "Menus",
-                "  x             command menu",
-                "  e             edit/view menu",
-                "  b             bookmark menu",
-                "  r             remotes",
-            ],
-            [
-                "Commands",
-                "  ;             command line (shell)",
-                "  :             command line (internal)",
-                "  s/S           search / search with grep",
-                "  /             search in file list",
-                "  i             calculate directory sizes",
-                "",
-                "Viewers",
-                "  p             processes",
-                "  o             PATH viewer",
-                "  k             env variables",
-                "  T             toggle color theme",
-                "",
-                "Other",
-                "  ESC ESC       show main screen",
-                "  Ctrl-L        reload panel",
-                "  Ctrl-C ×2     quit",
-                "  q             quit",
-                "  h             this help",
-            ],
+    def help_lines(self) -> list[str]:
+        """Help text generated from the key table plus fixed sections."""
+        sections: dict[str, list[tuple[str, str]]] = {}
+        user: list[tuple[str, str]] = []
+        for key, target in self.key_specs.items():
+            if target not in self.actions:
+                user.append((key, target))
+        for b in self.actions.values():
+            keys = self.keys_for(b.name)
+            if keys:
+                sections.setdefault(b.section, []).append(
+                    (", ".join(keys), b.label)
+                )
+        sections["Command line keys"] = [
+            ("Tab", "complete path / insert name"),
+            ("Ctrl-R", "search history"),
+            ("Ctrl-P, Ctrl-N", "previous / next command"),
+            ("Esc Enter", "insert tagged / current name"),
+            ("Esc h", "history list"),
+            ("Ctrl-A/E/U/K/W", "edit the line"),
         ]
-        col_widths = [max(len(line) for line in col) for col in columns]
-        col_gap = 3
-        rows = max(len(col) for col in columns)
-        h, w = self.scr.getmaxyx()
-        pad_x = 3
-        pad_y = 2
-        box_w = sum(col_widths) + col_gap * (len(columns) - 1) + pad_x * 2
-        box_h = rows + pad_y * 2
-        x0 = (w - box_w) // 2
-        y0 = (h - box_h) // 2
-        attr = curses.color_pair(CP_MENU)
-        attr_title = curses.color_pair(CP_FRAME) | curses.A_BOLD
-        attr_border = curses.color_pair(CP_FRAME)
-        # fill background
-        for dy in range(box_h):
-            self.draw_string(x0, y0 + dy, "", box_w, attr)
-        # border
-        self.set_cell(x0, y0, curses.ACS_ULCORNER, attr_border)
-        self.set_cell(x0 + box_w - 1, y0, curses.ACS_URCORNER, attr_border)
-        self.set_cell(x0, y0 + box_h - 1, curses.ACS_LLCORNER, attr_border)
-        self.set_cell(
-            x0 + box_w - 1, y0 + box_h - 1, curses.ACS_LRCORNER, attr_border
+        sections["Quick search (/)"] = [
+            ("letters", "jump to a matching name"),
+            ("Ctrl-S, Down", "next match"),
+            ("Ctrl-R, Up", "previous match"),
+        ]
+        sections["Anywhere"] = [
+            ("F9, Alt-F...", "menu bar (Alt = Esc, letter)"),
+            ("Esc v/n/p/</>", "scroll (Emacs style)"),
+            ("Esc Esc", "show command output"),
+            ("Esc, Ctrl-C", "cancel a copy or search"),
+            ("Ctrl-C Ctrl-C", "quit"),
+        ]
+        if user:
+            sections["Your keys (xc.conf)"] = user
+        kw = min(
+            max(len(k) for entries in sections.values() for k, _ in entries),
+            16,
         )
-        for i in range(1, box_w - 1):
-            self.set_cell(x0 + i, y0, curses.ACS_HLINE, attr_border)
-            self.set_cell(x0 + i, y0 + box_h - 1, curses.ACS_HLINE, attr_border)
-        for i in range(1, box_h - 1):
-            self.set_cell(x0, y0 + i, curses.ACS_VLINE, attr_border)
-            self.set_cell(x0 + box_w - 1, y0 + i, curses.ACS_VLINE, attr_border)
-        # content
-        cx = x0 + pad_x
-        for ci, col in enumerate(columns):
-            for ri, line in enumerate(col):
+        lines: list[str] = []
+        for name, entries in sections.items():
+            lines.append(name)
+            for k, label in entries:
+                lines.append(f"  {k:<{kw}}  {label}")
+            lines.append("")
+        lines.append("Keys and menus: ~/.xc/xc.conf (see README)")
+        return lines
+
+    def draw_help(self) -> None:
+        h, w = self.scr.getmaxyx()
+        lines = self.help_lines()
+        # Split into columns at section boundaries.
+        blocks: list[list[str]] = [[]]
+        for line in lines:
+            blocks[-1].append(line)
+            if line == "":
+                blocks.append([])
+        col_w = max(text_width(line) for line in lines) + 2
+        if (w - 6) // col_w < 2 and (w - 6) // 2 >= 48:
+            col_w = (w - 6) // 2  # two columns; the longest lines are cut
+        ncols = max(min((w - 6) // col_w, 3), 1)
+        target = -(-len(lines) // ncols)
+        cols: list[list[str]] = [[]]
+        for block in blocks:
+            if (
+                cols[-1]
+                and len(cols[-1]) + len(block) > target * 1.15
+                and len(cols) < ncols
+            ):
+                cols.append([])
+            cols[-1].extend(block)
+        rows = max(len(c) for c in cols)
+        box_w = min(col_w * len(cols) + 4, w)
+        box_h = min(rows + 2, h - 2)
+        view = box_h - 2
+        self.help_offset = min(self.help_offset, max(rows - view, 0))
+        x0 = (w - box_w) // 2
+        y0 = max((h - box_h) // 2, 1)
+        self._draw_box(x0, y0, box_w, box_h, " Keys ")
+        self._draw_shadow(x0, y0, box_w, box_h)
+        attr = curses.color_pair(CP_MENU)
+        attr_title = curses.color_pair(CP_HOTKEY) | curses.A_BOLD
+        for ci, col in enumerate(cols):
+            cx = x0 + 2 + ci * col_w
+            for ri in range(view):
+                li = self.help_offset + ri
+                if li >= len(col):
+                    break
+                line = col[li]
                 a = attr_title if line and not line.startswith(" ") else attr
-                self.draw_string(cx, y0 + pad_y + ri, line, col_widths[ci], a)
-            cx += col_widths[ci] + col_gap
+                self.draw_string(cx, y0 + 1 + ri, line, col_w - 1, a)
+        if rows > view:
+            hint = (
+                f" ↑↓ {self.help_offset + 1}-{self.help_offset + view}"
+                f"/{rows} "
+            )
+            self.safe_addstr(
+                y0 + box_h - 1,
+                x0 + box_w - len(hint) - 2,
+                hint,
+                curses.color_pair(CP_FRAME),
+            )
+
+    def draw_progress(self) -> None:
+        """Progress box of a copy/move/delete/download (Turbo Vision style
+        dialog with a bar)."""
+        info = self.progress_info
+        if info is None:
+            return
+        h, w = self.scr.getmaxyx()
+        box_w = min(64, w - 4)
+        box_h = 8
+        x0 = (w - box_w) // 2
+        y0 = max((h - box_h) // 2, 1)
+        attr = curses.color_pair(CP_MENU)
+        self._draw_box(x0, y0, box_w, box_h, f" {info.title} ")
+        self._draw_shadow(x0, y0, box_w, box_h)
+        inner = box_w - 6
+        self.draw_string(
+            x0 + 3, y0 + 2, shorten_middle(info.text, inner), inner, attr
+        )
+        bar_y = y0 + 3
+        if info.total > 0:
+            frac = min(info.done / info.total, 1.0)
+            filled = int(inner * frac)
+            self.safe_addstr(
+                bar_y, x0 + 3, "█" * filled, curses.color_pair(CP_INPUT)
+            )
+            self.safe_addstr(
+                bar_y, x0 + 3 + filled, "░" * (inner - filled), attr
+            )
+            stats = f"{format_size(info.done)} of {format_size(info.total)}"
+            stats += f"  {frac * 100:3.0f}%"
+        else:
+            self.safe_addstr(bar_y, x0 + 3, "░" * inner, attr)
+            stats = format_size(info.done) if info.done else ""
+        if info.rate > 0:
+            stats += f"  {format_size(int(info.rate))}/s"
+            if info.total > info.done:
+                left = int((info.total - info.done) / info.rate)
+                stats += f"  {left // 60}:{left % 60:02d} left"
+        self.draw_string(x0 + 3, y0 + 4, stats, inner, attr)
+        self.draw_string(
+            x0 + 3, y0 + 5, "Esc or Ctrl-C cancels", inner, attr | curses.A_DIM
+        )
 
     # -- Processes --
 
@@ -6619,22 +8727,7 @@ class App:
         attr_sel = curses.color_pair(CP_MENUSEL)
         attr_border = curses.color_pair(CP_FRAME)
 
-        # fill background
-        for dy in range(box_h):
-            self.draw_string(x0, y0 + dy, "", box_w, attr)
-        # border
-        self.set_cell(x0, y0, curses.ACS_ULCORNER, attr_border)
-        self.set_cell(x0 + box_w - 1, y0, curses.ACS_URCORNER, attr_border)
-        self.set_cell(x0, y0 + box_h - 1, curses.ACS_LLCORNER, attr_border)
-        self.set_cell(
-            x0 + box_w - 1, y0 + box_h - 1, curses.ACS_LRCORNER, attr_border
-        )
-        for i in range(1, box_w - 1):
-            self.set_cell(x0 + i, y0, curses.ACS_HLINE, attr_border)
-            self.set_cell(x0 + i, y0 + box_h - 1, curses.ACS_HLINE, attr_border)
-        for i in range(1, box_h - 1):
-            self.set_cell(x0, y0 + i, curses.ACS_VLINE, attr_border)
-            self.set_cell(x0 + box_w - 1, y0 + i, curses.ACS_VLINE, attr_border)
+        self._draw_box(x0, y0, box_w, box_h, "")
 
         title = " Processes "
         tx = x0 + (box_w - len(title)) // 2
@@ -6918,7 +9011,7 @@ class App:
                     self.proc_cursor = 0
                     self.proc_offset = 0
                 return
-            if 32 <= key <= 0x10FFFF:
+            if is_text(key):
                 ch = chr(key)
                 if ch == "k":
                     sel = self.selected_proc()
@@ -6977,7 +9070,7 @@ class App:
                 self.proc_env_offset = 0
             return
 
-        if 32 <= key <= 0x10FFFF:
+        if is_text(key):
             ch = chr(key)
             if self.proc_focus == "list":
                 if ch == "k":
@@ -7009,14 +9102,25 @@ class App:
         self.path_exe_path = ""
 
     def _draw_shadow(self, x0: int, y0: int, box_w: int, box_h: int) -> None:
+        """Turbo Vision shadow: the cells right of and below the box keep
+        their text but turn dark gray on black."""
+        h, w = self.scr.getmaxyx()
         sh = curses.color_pair(CP_SHADOW)
-        # Right edge (2 cols), shifted one row down.
+
+        def darken(y: int, x: int, n: int) -> None:
+            if y < 0 or y >= h or x >= w:
+                return
+            n = min(n, w - x)
+            if n <= 0:
+                return
+            try:
+                self.scr.chgat(y, x, n, sh)
+            except curses.error:
+                pass
+
         for dy in range(1, box_h + 1):
-            self.set_cell(x0 + box_w, y0 + dy, " ", sh)
-            self.set_cell(x0 + box_w + 1, y0 + dy, " ", sh)
-        # Bottom edge, shifted two cols right.
-        for dx in range(2, box_w):
-            self.set_cell(x0 + dx, y0 + box_h, " ", sh)
+            darken(y0 + dy, x0 + box_w, 2)
+        darken(y0 + box_h, x0 + 2, box_w)
 
     def _draw_box(
         self,
@@ -7026,70 +9130,85 @@ class App:
         box_h: int,
         title: str,
         attr: int | None = None,
+        double: bool = True,
     ) -> None:
+        """Filled window with a frame (double for windows and dialogs,
+        single for menus) and a centered title."""
         if attr is None:
             attr = curses.color_pair(CP_MENU)
         attr_border = attr
         if attr == curses.color_pair(CP_MENU):
             attr_border = curses.color_pair(CP_FRAME)
         attr_title = attr_border | curses.A_BOLD
+        fr = self.FRAME_DOUBLE if double else self.FRAME_SINGLE
+        inner = max(box_w - 2, 0)
         for dy in range(box_h):
             self.draw_string(x0, y0 + dy, "", box_w, attr)
-        self.set_cell(x0, y0, curses.ACS_ULCORNER, attr_border)
-        self.set_cell(x0 + box_w - 1, y0, curses.ACS_URCORNER, attr_border)
-        self.set_cell(x0, y0 + box_h - 1, curses.ACS_LLCORNER, attr_border)
-        self.set_cell(
-            x0 + box_w - 1, y0 + box_h - 1, curses.ACS_LRCORNER, attr_border
+        self.safe_addstr(
+            y0, x0, fr["tl"] + fr["h"] * inner + fr["tr"], attr_border
         )
-        for i in range(1, box_w - 1):
-            self.set_cell(x0 + i, y0, curses.ACS_HLINE, attr_border)
-            self.set_cell(x0 + i, y0 + box_h - 1, curses.ACS_HLINE, attr_border)
-        for i in range(1, box_h - 1):
-            self.set_cell(x0, y0 + i, curses.ACS_VLINE, attr_border)
-            self.set_cell(x0 + box_w - 1, y0 + i, curses.ACS_VLINE, attr_border)
+        for dy in range(1, box_h - 1):
+            self.safe_addstr(y0 + dy, x0, fr["v"], attr_border)
+            self.safe_addstr(y0 + dy, x0 + box_w - 1, fr["v"], attr_border)
+        self.safe_addstr(
+            y0 + box_h - 1,
+            x0,
+            fr["bl"] + fr["h"] * inner + fr["br"],
+            attr_border,
+        )
         if title:
-            tx = x0 + (box_w - len(title)) // 2
-            self.draw_string(tx, y0, title, len(title), attr_title)
+            tx = x0 + (box_w - text_width(title)) // 2
+            self.safe_addstr(y0, tx, title, attr_title)
 
     def draw_dialog(self) -> None:
         h, w = self.scr.getmaxyx()
         nf = len(self.dlg_labels)
+        nc = len(self.dlg_checks)
         nb = len(self.dlg_buttons)
         has_msg = bool(self.dlg_message)
         msg_lines = self.dlg_message.split("\n") if has_msg else []
         maxlabel = max([len(l) for l in self.dlg_labels], default=0)
 
-        btn_texts = [f"[ {b} ]" for b in self.dlg_buttons]
-        buttons_w = sum(len(t) for t in btn_texts) + 2 * max(nb - 1, 0)
+        btn_texts = [
+            f" {b} ".center(max(len(b) + 2, 10)) for b in self.dlg_buttons
+        ]
+        buttons_w = sum(len(t) + 1 for t in btn_texts) + 2 * max(nb - 1, 0)
 
-        desired_input = 46
-        field_w = (maxlabel + 1 + desired_input) if nf else 0
+        longest = max((len(f) for f in self.dlg_fields), default=0)
+        desired_input = min(max(46, longest + 3), max(w - maxlabel - 16, 20))
+        field_w = (maxlabel + 1 + desired_input + 3) if nf else 0
+        checks_w = max((len(c[0]) + 5 for c in self.dlg_checks), default=0)
         title_disp = f" {self.dlg_title} "
         inner_need = max(
-            max((len(l) for l in msg_lines), default=0),
+            max((text_width(l) for l in msg_lines), default=0),
             field_w,
+            checks_w,
             buttons_w,
-            len(title_disp),
+            len(title_disp) + 6,
         )
-        box_w = inner_need + 4
-        box_w = min(box_w, w - 4)
-        box_w = max(box_w, 24)
+        box_w = max(min(inner_need + 6, w - 4), 24)
 
-        # Interior row layout (offsets from first interior row).
+        # Interior row layout (offsets from the first interior row).
         interior = 1  # top padding
         msg_r = -1
         if has_msg:
             msg_r = interior
-            interior += len(msg_lines) + 1  # message lines + blank
+            interior += len(msg_lines) + 1
         field_rs: list[int] = []
         for _ in range(nf):
             field_rs.append(interior)
             interior += 1
-        if nf:
-            interior += 1  # blank between fields and buttons
+        check_rs: list[int] = []
+        if nc:
+            if nf:
+                interior += 1
+            for _ in range(nc):
+                check_rs.append(interior)
+                interior += 1
+        if nf or nc:
+            interior += 1  # blank before the buttons
         btn_r = interior
-        interior += 1
-        interior += 1  # bottom padding
+        interior += 2  # buttons and their shadow
         box_h = interior + 2
 
         x0 = (w - box_w) // 2
@@ -7104,22 +9223,25 @@ class App:
         base = CP_DLG_RED if self.dlg_danger else CP_MENU
         attr = curses.color_pair(base)
         attr_field = curses.color_pair(CP_INPUT)
-        if self.dlg_danger:
-            attr_btn, attr_btn_sel = attr, attr | curses.A_REVERSE
-        else:
-            attr_btn = curses.color_pair(CP_BUTTON)
-            attr_btn_sel = curses.color_pair(CP_BUTTONSEL) | curses.A_BOLD
+        attr_btn = curses.color_pair(CP_BUTTON)
+        attr_btn_sel = curses.color_pair(CP_BUTTONSEL) | curses.A_BOLD
+        attr_btn_key = curses.color_pair(CP_BUTTONKEY) | curses.A_BOLD
+        attr_btn_shadow = curses.color_pair(
+            CP_BTNSHADOW_RED if self.dlg_danger else CP_BTNSHADOW
+        )
 
-        self._draw_shadow(x0, y0, box_w, box_h)
         self._draw_box(x0, y0, box_w, box_h, title_disp, attr)
+        self._draw_shadow(x0, y0, box_w, box_h)
+        # Close box, as on every Turbo Vision window (Esc closes).
+        attr_close = attr if self.dlg_danger else curses.color_pair(CP_FRAME)
+        self.safe_addstr(y0, x0 + 2, "[■]", attr_close | curses.A_BOLD)
 
-        interior_x = x0 + 2
-        interior_w = box_w - 4
-        row_y = y0 + 1  # first interior row
+        interior_x = x0 + 3
+        interior_w = box_w - 6
+        row_y = y0 + 1
 
         if has_msg:
             for i, ml in enumerate(msg_lines):
-                # First line bold, detail lines plain.
                 la = (attr | curses.A_BOLD) if i == 0 else attr
                 self.draw_string(
                     interior_x, row_y + msg_r + i, ml, interior_w, la
@@ -7135,28 +9257,75 @@ class App:
                 self.draw_string(
                     interior_x, fy, self.dlg_labels[i], maxlabel, attr
                 )
+            has_hist = (
+                bool(self.dlg_hist_keys[i])
+                if i < len(self.dlg_hist_keys)
+                else False
+            )
+            fw = input_w - 3 if has_hist else input_w
             text = "".join(self.dlg_fields[i])
             cur = self.dlg_cursors[i]
             view = 0
-            if cur > input_w - 1:
-                view = cur - input_w + 1
-            visible = text[view : view + input_w]
-            self.draw_string(input_x, fy, visible, input_w, attr_field)
+            if cur > fw - 1:
+                view = cur - fw + 1
+            visible = text[view : view + fw]
+            self.draw_string(input_x, fy, " " + visible, fw, attr_field)
+            if view > 0:
+                self.safe_addstr(fy, input_x, "◄", attr_field)
+            if len(text) - view > fw - 1:
+                self.safe_addstr(fy, input_x + fw - 1, "►", attr_field)
+            if has_hist:
+                # Turbo Vision history button next to the input line.
+                # The half blocks round the green arrow off against the
+                # dialog background (green on gray), so no dark edges.
+                attr_side = curses.color_pair(
+                    CP_HISTSIDE_RED if self.dlg_danger else CP_HISTSIDE
+                )
+                self.safe_addstr(fy, input_x + fw, "▐", attr_side)
+                self.safe_addstr(
+                    fy, input_x + fw + 1, "↓", curses.color_pair(CP_BUTTON)
+                )
+                self.safe_addstr(fy, input_x + fw + 2, "▌", attr_side)
             if self.dlg_focus == i:
-                self.cursor_pos = (fy, input_x + (cur - view))
+                self.cursor_pos = (fy, input_x + 1 + (cur - view))
                 focused_fy = fy
 
-        # Buttons row, centered.
+        for ci, cr in enumerate(check_rs):
+            cy = row_y + cr
+            label, on = self.dlg_checks[ci]
+            focused = self.dlg_focus == nf + ci
+            ca = attr | curses.A_BOLD if focused else attr
+            self.draw_string(
+                interior_x,
+                cy,
+                f" [{'X' if on else ' '}] {label}",
+                interior_w,
+                ca,
+            )
+            if focused:
+                self.cursor_pos = (cy, interior_x + 2)
+
+        # Buttons with Turbo Vision shadows, centered.
         bx = interior_x + max((interior_w - buttons_w) // 2, 0)
         by = row_y + btn_r
         for bi, t in enumerate(btn_texts):
-            focused = self.dlg_focus == nf + bi
+            focused = self.dlg_focus == nf + nc + bi
             battr = attr_btn_sel if focused else attr_btn
-            self.draw_string(bx, by, t, len(t), battr)
-            bx += len(t) + 2
+            self.safe_addstr(by, bx, t, battr)
+            label = self.dlg_buttons[bi]
+            kx = bx + t.index(label[0]) if label else bx
+            if label:
+                self.safe_addstr(by, kx, label[0], attr_btn_key)
+            self.safe_addstr(by, bx + len(t), "▄", attr_btn_shadow)
+            self.safe_addstr(by + 1, bx + 1, "▀" * len(t), attr_btn_shadow)
+            bx += len(t) + 3
 
         # History dropdown for the focused field (drawn on top, below the box).
-        if focused_fy >= 0 and not self._dlg_on_button():
+        if (
+            focused_fy >= 0
+            and not self._dlg_on_button()
+            and not self._dlg_on_check()
+        ):
             items = self._dlg_history_items()
             if items:
                 self._draw_dlg_history(
@@ -7174,13 +9343,16 @@ class App:
     ) -> None:
         h, w = self.scr.getmaxyx()
         n = len(items)
-        list_w = min(max(list_w, 10), w - list_x - 1)
-        list_y = y0 + box_h  # just below the dialog box
-        if list_y + n + 1 > h:  # not enough room below → place above the box
-            list_y = max(0, y0 - n)
-        attr = curses.color_pair(CP_CMDLINE)
-        attr_sel = curses.color_pair(CP_CURSOR)
-        self._draw_shadow(list_x, list_y - 1, list_w, n + 1)
+        list_w = min(max(list_w, 10), w - list_x - 3)
+        list_y = y0 + box_h + 1  # below the dialog and its shadow
+        if list_y + n + 2 > h:  # not enough room below → above the box
+            list_y = max(1, y0 - n - 1)
+        self._draw_box(
+            list_x - 1, list_y - 1, list_w + 2, n + 2, " History ", double=False
+        )
+        self._draw_shadow(list_x - 1, list_y - 1, list_w + 2, n + 2)
+        attr = curses.color_pair(CP_MENU)
+        attr_sel = curses.color_pair(CP_MENUSEL)
         for i, item in enumerate(items):
             ry = list_y + i
             if ry < 0 or ry >= h:
@@ -7527,8 +9699,9 @@ class App:
 
     def handle_dialog_key(self, key: int) -> None:
         nf = len(self.dlg_labels)
+        nc = len(self.dlg_checks)
         nb = len(self.dlg_buttons)
-        total = nf + nb
+        total = nf + nc + nb
         if total == 0:
             self.close_dialog()
             return
@@ -7538,7 +9711,7 @@ class App:
             return
         if key in (curses.KEY_ENTER, 10, 13):
             if self._dlg_on_button():
-                self._dlg_activate_button(self.dlg_focus - nf)
+                self._dlg_activate_button(self.dlg_focus - nf - nc)
             else:
                 self._dlg_confirm()
             return
@@ -7551,16 +9724,32 @@ class App:
             self.dlg_hist_idx = -1
             return
 
+        if self._dlg_on_check():
+            ci = self.dlg_focus - nf
+            if key == 32:
+                self.dlg_checks[ci][1] = not self.dlg_checks[ci][1]
+            elif key == curses.KEY_UP and self.dlg_focus > 0:
+                self.dlg_focus -= 1
+            elif key == curses.KEY_DOWN:
+                self.dlg_focus += 1
+            return
+
         if self._dlg_on_button():
-            bi = self.dlg_focus - nf
+            bi = self.dlg_focus - nf - nc
             if key == curses.KEY_LEFT and bi > 0:
                 self.dlg_focus -= 1
             elif key == curses.KEY_RIGHT and bi < nb - 1:
                 self.dlg_focus += 1
-            elif key == curses.KEY_UP and nf > 0:
-                self.dlg_focus = nf - 1
+            elif key == curses.KEY_UP and nf + nc > 0:
+                self.dlg_focus = nf + nc - 1
             elif key == ord(" "):
                 self._dlg_activate_button(bi)
+            elif is_text(key):
+                ch = chr(key).lower()
+                for i, b in enumerate(self.dlg_buttons):
+                    if b[:1].lower() == ch:
+                        self._dlg_activate_button(i)
+                        break
             return
 
         # Focus is on a text field.
@@ -7603,7 +9792,14 @@ class App:
         elif key == 11:  # Ctrl-K
             self.dlg_hist_idx = -1
             self.dlg_fields[fi] = edit[:cur]
-        elif 32 <= key <= 0x10FFFF:
+        elif key == curses.KEY_DC:
+            self.dlg_hist_idx = -1
+            self.dlg_fields[fi] = edit[:cur] + edit[cur + 1 :]
+        elif key == curses.KEY_HOME:
+            self.dlg_cursors[fi] = 0
+        elif key == curses.KEY_END:
+            self.dlg_cursors[fi] = len(edit)
+        elif is_text(key):
             self.dlg_hist_idx = -1
             ch = chr(key)
             self.dlg_fields[fi] = edit[:cur] + [ch] + edit[cur:]
@@ -7611,72 +9807,50 @@ class App:
 
     def handle_menu_key(self, key: int) -> None:
         menu = self.menus.get(self.menu_active)
-        if not menu:
-            self.menu_active = ""
+        if not menu or not menu.items:
+            self.close_menus()
             return
+        n = len(menu.items)
+        on_bar = self.menu_bar >= 0 and not self.menu_stack
         if key == 27:
             self.pop_menu()
-        elif key == curses.KEY_UP:
-            if self.menu_cursor > 0:
-                self.menu_cursor -= 1
-        elif key == curses.KEY_DOWN:
-            if self.menu_cursor < len(menu.items) - 1:
-                self.menu_cursor += 1
+        elif key in (curses.KEY_F0 + 9, curses.KEY_F0 + 10):
+            self.close_menus()
+        elif key in (curses.KEY_UP, 16):
+            self.menu_cursor = (self.menu_cursor - 1) % n
+            self._menu_skip_separators(-1)
+        elif key in (curses.KEY_DOWN, 14):
+            self.menu_cursor = (self.menu_cursor + 1) % n
+            self._menu_skip_separators(1)
+        elif key in (curses.KEY_HOME, curses.KEY_PPAGE):
+            self.menu_cursor = 0
+            self._menu_skip_separators(1)
+        elif key in (curses.KEY_END, curses.KEY_NPAGE):
+            self.menu_cursor = n - 1
+            self._menu_skip_separators(-1)
+        elif key == curses.KEY_LEFT:
+            if on_bar:
+                self.open_bar(self.menu_bar - 1)
+            elif self.menu_stack:
+                self.pop_menu()
+        elif key == curses.KEY_RIGHT:
+            item = menu.items[self.menu_cursor]
+            if item.submenu:
+                self.exec_menu_item(item)
+            elif self.menu_bar >= 0:
+                self.open_bar(self.menu_bar + 1)
         elif key in (curses.KEY_ENTER, 10, 13):
             self.exec_menu_item(menu.items[self.menu_cursor])
-        elif 32 <= key <= 0x10FFFF:
+        elif is_text(key):
             ch = chr(key)
             for item in menu.items:
-                if item.key == ch:
+                if item.key and item.key == ch:
                     self.exec_menu_item(item)
                     return
-
-    def handle_grep_key(self, key: int) -> None:
-        if key == 27:
-            self.grep_mode = 0
-            return
-        if key in (curses.KEY_ENTER, 10, 13):
-            if self.grep_mode == 1:
-                self.grep_file_pattern = "".join(self.grep_edit).strip()
-                self.grep_edit = []
-                self.grep_cursor = 0
-                if self.grep_with_grep:
-                    self.grep_mode = 2
-                else:
-                    self.exec_grep()
-            else:
-                self.exec_grep()
-            return
-        if key in (curses.KEY_BACKSPACE, 127, 8):
-            if self.grep_cursor > 0:
-                self.grep_edit = (
-                    self.grep_edit[: self.grep_cursor - 1]
-                    + self.grep_edit[self.grep_cursor :]
-                )
-                self.grep_cursor -= 1
-        elif key == curses.KEY_LEFT:
-            if self.grep_cursor > 0:
-                self.grep_cursor -= 1
-        elif key == curses.KEY_RIGHT:
-            if self.grep_cursor < len(self.grep_edit):
-                self.grep_cursor += 1
-        elif key == 1:  # Ctrl-A
-            self.grep_cursor = 0
-        elif key == 5:  # Ctrl-E
-            self.grep_cursor = len(self.grep_edit)
-        elif key == 21:  # Ctrl-U
-            self.grep_edit = self.grep_edit[self.grep_cursor :]
-            self.grep_cursor = 0
-        elif key == 11:  # Ctrl-K
-            self.grep_edit = self.grep_edit[: self.grep_cursor]
-        elif 32 <= key <= 0x10FFFF:
-            ch = chr(key)
-            self.grep_edit = (
-                self.grep_edit[: self.grep_cursor]
-                + [ch]
-                + self.grep_edit[self.grep_cursor :]
-            )
-            self.grep_cursor += 1
+            for item in menu.items:  # letters are case-insensitive
+                if item.key and item.key.lower() == ch.lower():
+                    self.exec_menu_item(item)
+                    return
 
     def handle_search_key(self, key: int) -> None:
         if key == 27:
@@ -7698,11 +9872,34 @@ class App:
             if self.search_query:
                 self.search_query.pop()
                 self.search_navigate()
-        elif 32 <= key <= 0x10FFFF:
+        elif key in (19, curses.KEY_DOWN):  # Ctrl-S / Down: next match
+            self.search_step(1)
+        elif key in (18, curses.KEY_UP):  # Ctrl-R / Up: previous match
+            self.search_step(-1)
+        elif is_text(key):
             self.search_query.append(chr(key))
             self.search_navigate()
+        else:
+            # Any other key ends the search and does its usual job.
+            self.search_mode = False
+            self.search_query = []
+            self.handle_key(key)
+
+    def search_matches(self) -> list[int]:
+        """Indexes of files whose name contains the query (any case)."""
+        q = "".join(self.search_query).lower()
+        p = self.panels[self.active]
+        if not q:
+            return []
+        return [
+            i
+            for i, f in enumerate(p.files)
+            if f.name != ".." and q in f.name.lower()
+        ]
 
     def search_navigate(self) -> None:
+        """Jump to the first name starting with the query, else to the
+        first name containing it."""
         p = self.panels[self.active]
         prefix = "".join(self.search_query).lower()
         if not prefix:
@@ -7711,9 +9908,146 @@ class App:
             if f.name.lower().startswith(prefix):
                 p.move_to(i)
                 return
+        matches = self.search_matches()
+        if matches:
+            p.move_to(matches[0])
+
+    def search_step(self, step: int) -> None:
+        p = self.panels[self.active]
+        matches = self.search_matches()
+        if not matches:
+            return
+        if step > 0:
+            later = [i for i in matches if i > p.cursor]
+            p.move_to(later[0] if later else matches[0])
+        else:
+            earlier = [i for i in matches if i < p.cursor]
+            p.move_to(earlier[-1] if earlier else matches[-1])
+
+    # -- Command line editing --
+
+    def cmd_history_step(self, step: int) -> None:
+        """Ctrl-P (step 1, older) / Ctrl-N (step -1, newer) in the command
+        line, readline style; past the newest entry restores the text."""
+        if not self.cmd_history:
+            return
+        if self.cmd_walk_idx < 0:
+            if step < 0:
+                return
+            self.cmd_line_saved = list(self.cmd_line)
+        idx = self.cmd_walk_idx + step
+        if idx >= len(self.cmd_history):
+            return
+        self.cmd_walk_idx = idx
+        if idx < 0:
+            self.cmd_line = list(self.cmd_line_saved)
+        else:
+            self.cmd_line = list(self.cmd_history[idx])
+        self.cmd_cursor = len(self.cmd_line)
+
+    def handle_cmd_search_key(self, key: int) -> None:
+        """Ctrl-R reverse incremental search through the command history."""
+        q = self.cmd_search if self.cmd_search is not None else []
+        if key == 18:  # Ctrl-R again: older match
+            self._cmd_search_find(self.cmd_search_idx + 1)
+        elif key in (27, 7):  # ESC / Ctrl-G: cancel
+            self.cmd_search = None
+            self.cmd_line = list(self.cmd_line_saved)
+            self.cmd_cursor = len(self.cmd_line)
+        elif key in (curses.KEY_ENTER, 10, 13):
+            self.cmd_search = None
+            self.exec_command()
+        elif key in (curses.KEY_BACKSPACE, 127, 8):
+            if q:
+                q.pop()
+            self._cmd_search_find(0)
+        elif is_text(key):
+            q.append(chr(key))
+            self._cmd_search_find(max(self.cmd_search_idx, 0))
+        else:
+            # Accept the match and edit it.
+            self.cmd_search = None
+            self.handle_cmd_key(key)
+
+    def _cmd_search_find(self, start: int) -> None:
+        q = "".join(self.cmd_search or [])
+        for i in range(max(start, 0), len(self.cmd_history)):
+            if q in self.cmd_history[i]:
+                self.cmd_search_idx = i
+                self.cmd_line = list(self.cmd_history[i])
+                self.cmd_cursor = len(self.cmd_line)
+                self.cmd_search_failed = False
+                return
+        self.cmd_search_failed = True
+
+    def complete_cmd(self) -> None:
+        """Tab: complete the path (or, for the first word, the command)
+        before the cursor; with nothing typed, insert the file name."""
+        p = self.panels[self.active]
+        line = "".join(self.cmd_line[: self.cmd_cursor])
+        i = len(line)
+        while i > 0 and not (
+            line[i - 1] == " " and line[i - 2 : i - 1] != "\\"
+        ):
+            i -= 1
+        word = line[i:]
+        self.cmd_completions = []
+        if not word:
+            f = p.selected_file()
+            if f and f.name != "..":
+                self.cmd_insert_string(quote_if_needed(f.name))
+            return
+        raw = re.sub(r"\\(.)", r"\1", word)
+        first_word = not line[:i].strip()
+        expanded = expand_home(raw)
+        dir_part, prefix = os.path.split(expanded)
+        search_dir = os.path.join(self.shell_cwd(), dir_part)
+        cands: set[str] = set()
+        try:
+            for name in os.listdir(search_dir):
+                if name.startswith(prefix) and (
+                    prefix.startswith(".") or not name.startswith(".")
+                ):
+                    cands.add(name)
+        except OSError:
+            pass
+        if first_word and "/" not in raw:
+            for d in os.environ.get("PATH", "").split(os.pathsep):
+                try:
+                    for name in os.listdir(d or "."):
+                        if name.startswith(prefix):
+                            cands.add(name)
+                except OSError:
+                    continue
+        if not cands:
+            return
+        names = sorted(cands)
+        if len(names) == 1:
+            name = names[0]
+            full = os.path.join(search_dir, name)
+            suffix = "/" if os.path.isdir(full) else " "
+        else:
+            name = os.path.commonprefix(names)
+            suffix = ""
+            self.cmd_completions = names
+        add = name[len(prefix) :]
+        self.cmd_insert_string(shell_escape(add) + suffix)
 
     def handle_cmd_key(self, key: int) -> None:
         p = self.panels[self.active]
+        self.cmd_completions = []
+        if self.cmd_search is not None:
+            self.handle_cmd_search_key(key)
+            return
+        if key != 16 and key != 14:
+            self.cmd_walk_idx = -1
+        if key == 18:  # Ctrl-R: reverse search through the history
+            if self.cmd_history:
+                self.cmd_search = []
+                self.cmd_search_idx = 0
+                self.cmd_search_failed = False
+                self.cmd_line_saved = list(self.cmd_line)
+            return
         if key == 27:
             if self.cmd_hist_mode:
                 self.cmd_hist_mode = False
@@ -7733,8 +10067,7 @@ class App:
                 self.cmd_mode = 0
                 self.cmd_hist_mode = False
                 return
-            if isinstance(next_key, str):
-                next_key = ord(next_key)
+            next_key = to_key(next_key)
             if next_key in (curses.KEY_ENTER, 10, 13):
                 if p.tagged:
                     names = [
@@ -7773,16 +10106,33 @@ class App:
             else:
                 self.cmd_hist_mode = False
                 self.cmd_hist_idx = -1
-                if 32 <= key <= 0x10FFFF:
+                if is_text(key):
                     self.cmd_insert_string(chr(key))
             return
 
         if key in (curses.KEY_ENTER, 10, 13):
             self.exec_command()
         elif key == 9:  # Tab
-            f = p.selected_file()
-            if f and f.name != "..":
-                self.cmd_insert_string(quote_if_needed(f.name))
+            self.complete_cmd()
+        elif key == 16:  # Ctrl-P
+            self.cmd_history_step(1)
+        elif key == 14:  # Ctrl-N
+            self.cmd_history_step(-1)
+        elif key == curses.KEY_DC:
+            if self.cmd_cursor < len(self.cmd_line):
+                del self.cmd_line[self.cmd_cursor]
+        elif key == curses.KEY_HOME:
+            self.cmd_cursor = 0
+        elif key == curses.KEY_END:
+            self.cmd_cursor = len(self.cmd_line)
+        elif key == 23:  # Ctrl-W: delete the word before the cursor
+            i = self.cmd_cursor
+            while i > 0 and self.cmd_line[i - 1] == " ":
+                i -= 1
+            while i > 0 and self.cmd_line[i - 1] != " ":
+                i -= 1
+            del self.cmd_line[i : self.cmd_cursor]
+            self.cmd_cursor = i
         elif key == curses.KEY_UP:
             p.move_to(p.cursor - 1)
         elif key == curses.KEY_DOWN:
@@ -7809,7 +10159,7 @@ class App:
             self.cmd_cursor = 0
         elif key == 11:  # Ctrl-K
             self.cmd_line = self.cmd_line[: self.cmd_cursor]
-        elif 32 <= key <= 0x10FFFF:
+        elif is_text(key):
             self.cmd_insert_string(chr(key))
 
     def show_main_screen(self) -> None:
@@ -7846,10 +10196,14 @@ class App:
 
     def handle_meta(self, key: int) -> None:
         p = self.panels[self.active]
-        h, _ = self.scr.getmaxyx()
-        page_size = max(1, h - 3)
-        if 32 <= key <= 0x10FFFF:
+        page_size = max(1, p.visible_rows)
+        if is_text(key):
             ch = chr(key)
+            # Alt-F, Alt-E, ... open the menu bar (Esc then the letter).
+            for i, (title, _) in enumerate(self.MENU_BAR):
+                if ch == title[0].lower():
+                    self.open_bar(i)
+                    return
             if ch == "v":
                 p.move_to(p.cursor - page_size)
             elif ch == "n":
@@ -7863,7 +10217,7 @@ class App:
 
     def handle_key(self, key: int) -> None:
         if self.help_mode:
-            self.help_mode = False
+            self.handle_help_key(key)
             return
         if self.dlg_active:
             self.handle_dialog_key(key)
@@ -7879,9 +10233,6 @@ class App:
             return
         if self.menu_active:
             self.handle_menu_key(key)
-            return
-        if self.grep_mode > 0:
-            self.handle_grep_key(key)
             return
         if self.search_mode:
             self.handle_search_key(key)
@@ -7899,95 +10250,37 @@ class App:
                 next_key = None
             self.scr.timeout(-1)
             if next_key is not None:
-                if isinstance(next_key, str):
-                    next_key = ord(next_key)
+                next_key = to_key(next_key)
                 if next_key == 27:
                     self.show_main_screen()
                 else:
                     self.handle_meta(next_key)
             return
 
-        p = self.panels[self.active]
-        h, _ = self.scr.getmaxyx()
-        page_size = max(1, h - 3)
-        half_page = max(1, page_size // 2)
+        # Keymaps added by editing the script (add_keymap) come first.
+        if is_text(key) and chr(key) in self.keymaps:
+            self.keymaps[chr(key)]()
+            return
+        target = self.keytab.get(key)
+        if target:
+            self.run_target(target)
 
-        if key == curses.KEY_UP:
-            p.move_to(p.cursor - 1)
-        elif key == curses.KEY_DOWN:
-            p.move_to(p.cursor + 1)
-        elif key == curses.KEY_LEFT:
-            p.move_to(p.cursor - page_size)
-        elif key == curses.KEY_RIGHT:
-            p.move_to(p.cursor + page_size)
-        elif key in (curses.KEY_ENTER, 10, 13):
-            p.enter()
-        elif key == 9:  # Tab
-            self.active = 1 - self.active
-        elif key in (curses.KEY_BACKSPACE, 127, 8):
-            p.go_up()
-        elif key == curses.KEY_PPAGE:
-            p.move_to(p.cursor - page_size)
-        elif key == curses.KEY_NPAGE:
-            p.move_to(p.cursor + page_size)
+    def handle_help_key(self, key: int) -> None:
+        if key in (curses.KEY_UP, 16):
+            self.help_offset -= 1
+        elif key in (curses.KEY_DOWN, 14):
+            self.help_offset += 1
+        elif key in (curses.KEY_PPAGE, curses.KEY_LEFT):
+            self.help_offset -= 10
+        elif key in (curses.KEY_NPAGE, curses.KEY_RIGHT, 32):
+            self.help_offset += 10
         elif key == curses.KEY_HOME:
-            p.move_to(0)
+            self.help_offset = 0
         elif key == curses.KEY_END:
-            p.move_to(len(p.files) - 1)
-        elif key == 14:  # Ctrl-N
-            p.move_to(p.cursor + 1)
-        elif key == 16:  # Ctrl-P
-            p.move_to(p.cursor - 1)
-        elif key == 1:  # Ctrl-A
-            p.move_to(0)
-        elif key == 5:  # Ctrl-E
-            p.move_to(len(p.files) - 1)
-        elif key == 4:  # Ctrl-D
-            p.move_to(p.cursor + half_page)
-        elif key == 21:  # Ctrl-U
-            p.move_to(p.cursor - half_page)
-        elif key == 22:  # Ctrl-V
-            p.move_to(p.cursor + page_size)
-        elif key == 12:  # Ctrl-L
-            p.reload()
-        elif key == 15:  # Ctrl-O - toggle main screen to see command output
-            self.show_main_screen()
-        elif 32 <= key <= 0x10FFFF:
-            ch = chr(key)
-            # Check keymaps first
-            if ch in self.keymaps:
-                self.keymaps[ch]()
-                return
-            if ch == "q":
-                self.do_save_state()
-                raise SystemExit(0)
-            elif ch == "k":
-                p.move_to(p.cursor - 1)
-            elif ch == "j":
-                p.move_to(p.cursor + 1)
-            elif ch == "h":
-                self.help_mode = True
-            elif ch == "^":
-                p.move_to(0)
-            elif ch == "G":
-                p.move_to(len(p.files) - 1)
-            elif ch == "/":
-                self.search_mode = True
-                self.search_query = []
-            elif ch == " ":
-                f = p.selected_file()
-                if f and f.name != "..":
-                    if f.name in p.tagged:
-                        del p.tagged[f.name]
-                    else:
-                        p.tagged[f.name] = True
-                    p.move_to(p.cursor + 1)
-            elif ch == "i":
-                self.calc_selected_dir_sizes()
-            elif ch == "+":
-                p.tagged = {f.name: True for f in p.files if f.name != ".."}
-            elif ch == "_":
-                p.tagged = {}
+            self.help_offset = 1 << 30
+        else:
+            self.help_mode = False
+        self.help_offset = max(0, self.help_offset)
 
     def run(self) -> None:
         self.scr.keypad(True)
@@ -8004,8 +10297,7 @@ class App:
                 key = self.scr.get_wch()
             except curses.error:
                 continue
-            if isinstance(key, str):
-                key = ord(key)
+            key = to_key(key)
             if key == 3:  # Ctrl-C
                 if self.ctrl_c_pending:
                     self.do_save_state()
@@ -8013,10 +10305,19 @@ class App:
                 self.ctrl_c_pending = True
                 self.err_msg = "press Ctrl-C again to terminate"
                 continue
-            if self.ctrl_c_pending:
-                self.ctrl_c_pending = False
-                self.err_msg = ""
-            self.handle_key(key)
+            if key == curses.KEY_RESIZE:
+                continue  # redrawn at the new size
+            self.ctrl_c_pending = False
+            # A message stays until the next key, so it is never stale.
+            self.err_msg = ""
+            self.refresh_config()
+            try:
+                self.handle_key(key)
+            except OpCancelled:
+                # Safety net: every transfer catches its own cancel.
+                self.op_cancelled = False
+                self.end_progress()
+                self.set_error("cancelled")
 
 
 # ---------------------------------------------------------------------------
@@ -8034,7 +10335,47 @@ def pick_theme(saved: AppState | None) -> str:
     return THEMES[0]
 
 
+def disable_terminal_rep() -> bool:
+    """ncurses before 6.1 sends a run of identical non-ASCII characters
+    with the terminal's `rep` capability as `%c` with the code point cut
+    to one byte, so a line of `═` (U+2550) shows as `PPPP` and `─` (U+2500)
+    as NULs that leave holes. Clear `rep` in the loaded terminfo entry
+    (found by the pointer `tigetstr` returns) so ncurses writes the
+    characters themselves. Returns True if it was cleared."""
+    if curses.ncurses_version >= (6, 1):
+        return False
+    try:
+        import ctypes
+
+        lib = ctypes.CDLL(None)
+        lib.tigetstr.restype = ctypes.c_void_p
+        lib.tigetstr.argtypes = [ctypes.c_char_p]
+        rep = lib.tigetstr(b"rep")
+        if not rep or rep == ctypes.c_void_p(-1).value:
+            return False
+        term = ctypes.c_void_p.in_dll(lib, "cur_term").value
+        if not term:
+            return False
+        # TERMINAL starts with TERMTYPE: term_names, str_table, Booleans,
+        # Numbers, Strings (char **).
+        strings = ctypes.cast(
+            term + 4 * ctypes.sizeof(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)),
+        )[0]
+        for i in range(1024):
+            if strings[i] == rep:
+                strings[i] = None
+                log.info(
+                    "disabled terminfo rep (ncurses %s)", curses.ncurses_version
+                )
+                return True
+    except Exception as e:
+        log.info("cannot disable terminfo rep: %s", e)
+    return False
+
+
 def main(stdscr: curses.window, dirs: list[str]) -> None:
+    disable_terminal_rep()
     saved = load_state()
     theme = pick_theme(saved)
     init_colors(theme)
@@ -8056,97 +10397,8 @@ def main(stdscr: curses.window, dirs: list[str]) -> None:
 
     app = App(stdscr, paths[0], paths[1], saved)
     app.theme = theme
-
-    # Register menus
-    app.add_menu(
-        "command",
-        [
-            MenuItem("c", "copy", app.action_copy),
-            MenuItem("m", "move", app.action_move),
-            MenuItem("d", "delete", app.action_remove),
-            MenuItem("k", "mkdir", app.action_mkdir),
-            MenuItem("t", "touch", app.action_touch),
-            MenuItem("p", "chmod", app.action_chmod),
-            MenuItem("r", "rename", app.action_rename),
-            MenuItem("g", "chdir", app.action_chdir),
-        ],
-    )
-
-    app.add_menu(
-        "bookmark",
-        [
-            MenuItem("h", "home", lambda: app.action_chdir(home)),
-            MenuItem(
-                "d",
-                "desktop",
-                lambda: app.action_chdir(os.path.join(home, "Desktop")),
-            ),
-            MenuItem(
-                "w",
-                "downloads",
-                lambda: app.action_chdir(os.path.join(home, "Downloads")),
-            ),
-            MenuItem(
-                "g",
-                "github",
-                lambda: app.action_chdir(os.path.join(home, "github")),
-            ),
-            MenuItem(
-                "i",
-                "iproov",
-                lambda: app.action_chdir(os.path.join(home, "iproov")),
-            ),
-            MenuItem(
-                "b",
-                "dropbox",
-                lambda: app.action_chdir(os.path.join(home, "Dropbox")),
-            ),
-        ]
-        + (
-            [
-                MenuItem(
-                    "f",
-                    "fork",
-                    lambda: app.action_run("fork"),
-                ),
-            ]
-            if sys.platform == "darwin"
-            else []
-        ),
-    )
-
-    app.add_menu(
-        "edit/view",
-        [
-            MenuItem("e", "vi", lambda: app.action_run("vi %F")),
-            MenuItem("m", "mcedit", lambda: app.action_run("mcedit %F")),
-            MenuItem("v", "mcview", lambda: app.action_run("mcview %F")),
-            MenuItem("l", "less", lambda: app.action_run("less %F")),
-            MenuItem("j", "jq", lambda: app.action_run("cat %F | jq .")),
-            MenuItem("x", "xxd", lambda: app.action_run("xxd -g 1 %F")),
-        ]
-        + (
-            [MenuItem("c", "cot", lambda: app.action_run("cot %F"))]
-            if sys.platform == "darwin"
-            else []
-        ),
-    )
-
-    # Register keymaps
-    app.add_keymap("x", lambda: app.menu_selector("command"))
-    app.add_keymap("b", lambda: app.menu_selector("bookmark"))
-    app.add_keymap("e", lambda: app.menu_selector("edit/view"))
-    app.add_keymap(";", lambda: setattr(app, "cmd_mode", 1))
-    app.add_keymap(":", lambda: setattr(app, "cmd_mode", 2))
-    app.add_keymap("r", lambda: app.action_remotes())
-    app.add_keymap("s", lambda: app.start_grep(False))
-    app.add_keymap("S", lambda: app.start_grep(True))
-    app.add_keymap("p", lambda: app.action_processes())
-    app.add_keymap("o", lambda: app.action_path_viewer())
-    app.add_keymap("k", lambda: app.action_env_viewer())
-    app.add_keymap("=", lambda: app.action_sync_panels())
-    app.add_keymap("T", lambda: app.action_toggle_theme())
-
+    # Menus and keys come from App.define_actions/build_menus and
+    # ~/.xc/xc.conf ("keys", "menus", "bookmarks"); see the README.
     app.run()
 
 

@@ -92,44 +92,79 @@ This fetches the latest `xc.py` from the repository, compares versions, and repl
 
 ### Dual-panel concept
 
-xc shows two file panels side by side. One panel is **active** (highlighted border), the other is **inactive**. You navigate files in the active panel and use the inactive panel as a target for file operations like copy and move. Press `Tab` to switch the active panel. Press `h` / `l` to activate the left / right panel directly.
+xc shows two file panels side by side, Turbo Vision style: a menu bar on top, the active panel framed with a double line, a function key bar at the bottom. One panel is **active**, the other is **inactive**. You navigate files in the active panel and use the inactive panel as a target for file operations like copy and move. Press `Tab` to switch the active panel, `w` to swap the two panels, and `=` to show the active directory in the other panel too.
+
+Each panel has column headers (the sorted column is marked with `↑`/`↓`), a scroll bar when the list is longer than the panel, and a status line under the list with the permissions, size, date and name of the file under its cursor. The bottom frame shows the position and either the free disk space or the number and size of the tagged files.
 
 On first launch, the active panel opens in the current working directory and the other panel opens in your home directory. These defaults also apply when a panel’s saved directory is missing.
 
+### Menu bar and function keys
+
+`F9` opens the menu bar (`File`, `Edit`, `Go`, `Search`, `Tools`, `Options`, `Help`); `Left`/`Right` move between the menus, a letter or `Enter` picks an item, `Esc` closes. `Esc` followed by a menu's first letter (`Alt-F`, `Alt-G`, ... in terminals that send `Esc` for `Alt`) opens that menu directly. Menu items show their keyboard shortcut on the right; items with `►` open a submenu.
+
+The bottom line lists what `F1`..`F10` do. The defaults follow Midnight Commander:
+
+| Key        | Action                        |
+| ---------- | ----------------------------- |
+| `F1`       | Help (all keys, generated from the current key table) |
+| `F2`       | User menu (from `~/.xc/xc.conf`) |
+| `F3`       | View (`viewer`, default `less %F`); enters a directory |
+| `F4`       | Edit (`editor`, default `$VISUAL`/`$EDITOR`/`vi`) |
+| `F5`       | Copy                          |
+| `F6`       | Move                          |
+| `Shift-F6` | Rename                        |
+| `F7`       | Make directory                |
+| `Shift-F4` | Create an empty file          |
+| `F8`       | Delete                        |
+| `F9`       | Menu bar                      |
+| `F10`      | Quit                          |
+
+Menus that open from a key (`x`, `e`, `b`, `r`, `,`, `H`, `F2`) pop up at the cursor.
+
 ### Navigation
 
-| Key                 | Action                                       |
-| ------------------- | -------------------------------------------- |
-| `Up` / `Ctrl-P`     | Move cursor up                               |
-| `Down` / `j`        | Move cursor down                             |
-| `Enter`             | Enter directory, open VFS or run association |
-| `Backspace`         | Go to parent directory (or exit VFS)         |
-| `Left` / `Right`    | Page up / page down                          |
-| `PgUp` / `PgDn`     | Page up / page down                          |
-| `Home` / `^`        | Jump to first file                           |
-| `End` / `G`         | Jump to last file                            |
-| `Ctrl-D` / `Ctrl-U` | Half-page down / up                          |
-| `Ctrl-L`            | Reload current directory                     |
-| `Tab`               | Switch active panel                          |
-| `=`                 | Open active directory in other panel         |
-| `h` / `l`           | Activate left / right panel                  |
-| `T`                 | Toggle color theme (`borland` / `classic`)   |
-| `q`                 | Quit                                         |
+| Key                    | Action                                       |
+| ---------------------- | -------------------------------------------- |
+| `Up` / `Ctrl-P`        | Move cursor up                               |
+| `Down` / `Ctrl-N` / `j`| Move cursor down                             |
+| `Enter`                | Enter directory, open VFS or run association |
+| `Backspace`            | Go to parent directory (or exit VFS)         |
+| `Left` / `Right`       | Page up / page down                          |
+| `PgUp` / `PgDn`        | Page up / page down                          |
+| `Home` / `Ctrl-A` / `^`| Jump to first file                           |
+| `End` / `Ctrl-E` / `G` | Jump to last file                            |
+| `Ctrl-D` / `Ctrl-U`    | Half-page down / up                          |
+| `Ctrl-L`               | Reload both panels                           |
+| `Tab`                  | Switch active panel                          |
+| `-`                    | Previous directory (like `cd -`)             |
+| `H`                    | Directory history menu (saved across sessions) |
+| `=`                    | Open active directory in other panel         |
+| `w`                    | Swap the panels                              |
+| `,`                    | Sort menu: name, extension, size, time, reverse |
+| `.`                    | Show / hide dot files                        |
+| `f`                    | Filter the panel by a glob (e.g. `*.py`; empty clears) |
+| `T`                    | Toggle color theme (`borland` / `classic`)   |
+| `h` / `F1`             | Help                                         |
+| `q` / `F10`            | Quit                                         |
+
+The sort order is per panel; it, the dot file setting and the directory history are saved in `~/.xc/xc.json`. The filter is shown in the panel title and keeps directories visible. All keys can be changed in `~/.xc/xc.conf` (see [Configuration](#configuration-xcconf)).
 
 ### File operations (`x`)
 
-Press `x` to open the **command** menu:
+Press `x` to open the **command** menu (or use the function keys above):
 
 | Key | Action                                                              |
 | --- | ------------------------------------------------------------------- |
-| `c` | **Copy** -- copy file or tagged files from active to inactive panel |
-| `m` | **Move** -- move (rename) file or tagged files                      |
-| `d` | **Delete** -- delete file or tagged files                           |
-| `k` | **Mkdir** -- create a new directory                                 |
-| `t` | **Touch** -- create an empty file                                   |
-| `p` | **Chmod** -- change file permissions                                |
-| `r` | **Rename** -- rename the selected file                              |
-| `g` | **Chdir** -- type a path to navigate to                             |
+| `c` | **Copy** (`F5`) -- copy file or tagged files from active to inactive panel |
+| `m` | **Move** (`F6`) -- move (rename) file or tagged files                      |
+| `d` | **Delete** (`F8`) -- delete file or tagged files                           |
+| `k` | **Mkdir** (`F7`) -- create a new directory                                 |
+| `t` | **Touch** (`Shift-F4`) -- create an empty file                             |
+| `p` | **Chmod** -- change file permissions                                       |
+| `r` | **Rename** (`Shift-F6`) -- rename the selected file                        |
+| `g` | **Chdir** -- type a path to navigate to                                    |
+
+`Y` copies the full path of the file under the cursor (or of the tagged files) to the clipboard, with `pbcopy`, `wl-copy`, `xclip` or `xsel`, or with the OSC 52 escape sequence, which most terminals support even over ssh.
 
 Copy and move operations use the inactive panel's current path as the default destination. A prompt lets you edit the destination before confirming.
 When both panels are local, replace the destination with a new filename to make a copy in the active directory. Relative paths also start from the active directory.
@@ -179,18 +214,32 @@ On move, a source file is deleted only after it has been fully copied -- skipped
 
 ### Tagging and group operations
 
-Press `Space` on a file to **tag** it (marked with `+`). Tagged files are used as the source for copy, move, delete, and chmod. If nothing is tagged, the operation applies to the file under the cursor.
+Press `Space` (or `Insert`) on a file to **tag** it (marked with `+`). Tagged files are used as the source for copy, move, delete, and chmod. If nothing is tagged, the operation applies to the file under the cursor.
 
-| Key     | Action                                              |
-| ------- | --------------------------------------------------- |
-| `Space` | Toggle tag on current file and move down            |
-| `+`     | Tag all files in current directory                  |
-| `_`     | Untag all                                           |
-| `i`     | Calculate sizes of tagged (or selected) directories |
+| Key               | Action                                              |
+| ----------------- | --------------------------------------------------- |
+| `Space`/`Insert`  | Toggle tag on current file and move down            |
+| `+`               | Tag all files in current directory                  |
+| `_`               | Untag all                                           |
+| `*`               | Invert the tags                                     |
+| `i`               | Calculate sizes of tagged (or selected) directories |
+
+Tags survive reloading the panel (after a shell command, `Ctrl-L`, ...). After a copy, the files that were copied are untagged, as in Midnight Commander.
+
+### Progress and cancelling
+
+Copies, moves, deletes and downloads show a progress box with the current file, a progress bar, the speed and the time left. Press `Esc` or `Ctrl-C` to cancel at any point, also in the middle of a large file and on every remote (SSH, S3, GCS, OCI, Google Drive, Dropbox):
+
+- a local destination is written to a temporary file next to the target and renamed only when complete, so a cancelled copy leaves nothing behind;
+- uploads are aborted before the object is created (S3, OCI), or the resumable/session upload is never finished (GCS, Google Drive, Dropbox);
+- an SSH upload only replaces the target after the expected number of bytes arrived; a cancelled one leaves an existing file unchanged;
+- downloads (also for `%F` commands and archives opened from a remote) stop at once.
+
+Remote downloads and uploads are streamed in chunks, so large files work over SSH without a time limit. On a move, the sources are kept when the copy was cancelled. `Esc` also stops the directory size calculation (`i`) and searches.
 
 ### Bookmarks (`b`)
 
-Press `b` to open the **bookmark** menu for quick jumps to common directories (home, desktop, downloads, etc.).
+Press `b` to open the **bookmark** menu for quick jumps to common directories: home, desktop, downloads, documents, `~/github`, `~/iproov`, Dropbox, the temp directory and `/` (only those that exist). Define your own list with `bookmarks` in `~/.xc/xc.conf`. `H` shows the recently visited directories and `-` goes back to the previous one.
 
 ### Remotes (`r`)
 
@@ -209,9 +258,9 @@ Example setup:
   webserver.ssh
 ```
 
-### Editor (`e`) and view (`v`)
+### Editor (`e`) and view (`F3`, `F4`)
 
-Press `e` to open a file in an editor, or `v` to view it. These menus launch external commands with the current file path substituted via macros (see below). On remote VFS (SSH, S3, GCS, OCI, GDrive), the file is automatically downloaded to a temp location, opened locally, and uploaded back if modified.
+`F3` views the file with `viewer` and `F4` edits it with `editor` from `~/.xc/xc.conf` (defaults: `less %F`, and `$VISUAL`, `$EDITOR` or `vi` with `%F`). Press `e` for a menu of other editors and viewers (`vi`, `mcedit`, `mcview`, `less`, `jq`, `xxd`). These launch external commands with the current file path substituted via macros (see below). On remote VFS (SSH, S3, GCS, OCI, GDrive, Dropbox), the file is automatically downloaded to a temp location, opened locally, and uploaded back if modified.
 
 ### File associations (`Enter`)
 
@@ -252,7 +301,20 @@ There are two command-line modes:
 | `;` | **Direct** | Run a command interactively in the terminal    |
 | `:` | **Piped**  | Run a command; output is piped through `less`  |
 
-Both modes support macro expansion. The command runs in the active panel's current directory. If the command exits with a non-zero code, the error is shown in the bottom line.
+Both modes expand [macros](#macros) (`%f`, `%F`, `%m`, ...). The command runs in the active panel's current directory (inside an archive or a remote, in the local directory it was opened from). If the command exits with a non-zero code, the error is shown in the bottom line. A trailing `&` (or `%&`) runs the command in the background without terminal output. Afterwards both panels are reloaded (the other one only when it is a local directory).
+
+| Key (command line)  | Action                                                     |
+| ------------------- | ---------------------------------------------------------- |
+| `Tab`               | Complete the path (or command) before the cursor; with nothing typed, insert the file name. Several matches are listed above the line |
+| `Ctrl-R`            | Reverse search in the history; `Ctrl-R` again for older matches, `Enter` runs, `Esc` cancels |
+| `Ctrl-P` / `Ctrl-N` | Previous / next command from the history                   |
+| `Esc` `Enter`       | Insert the tagged file names (or the current one)          |
+| `Esc` `h`           | History list                                               |
+| `Up` / `Down`       | Move the panel cursor                                      |
+| `Ctrl-A` / `Ctrl-E` / `Home` / `End` | Start / end of the line                   |
+| `Ctrl-U` / `Ctrl-K` / `Ctrl-W` / `Delete` | Delete to the start / to the end / the word before / the character |
+
+With `"pause": "error"` in `~/.xc/xc.conf`, xc waits for a key after a `;` command that failed (`"always"` after every command; the default `"never"` returns at once, and `Esc` `Esc` shows the output).
 
 ### Alternate screen and command output
 
@@ -270,18 +332,17 @@ Once on the main screen you can scroll through your terminal's history as usual.
 
 ### Search (`/`)
 
-Press `/` to start an incremental search. Type characters to filter -- the cursor jumps to the first matching file. Press `Enter` to accept or `Esc` to cancel.
+Press `/` to start a quick search. Type characters: the cursor jumps to the first name starting with them, or else to the first name containing them (any case). `Ctrl-S` or `Down` goes to the next match, `Ctrl-R` or `Up` to the previous one; the line shows the match count. `Enter` enters a directory (or puts a file name on the command line), `Esc` stops, and any other key stops the search and does its usual job.
 
 ### Search (`s` / `S`)
 
-Press `s` to search by file name pattern, or `S` to search file contents (grep).
+Press `s` to find files by name, or `S` to find files containing a text. A dialog asks for:
 
-- `s` -- **File search**. A `search` prompt appears. Enter a glob pattern (e.g. `*.py`) to find matching files recursively.
-- `S` -- **Grep search**. A two-step prompt:
-  1. **File pattern** -- `search` prompt appears. Enter a glob pattern to filter by filename (default `*.*`).
-  2. **Search string** -- `search *.py grep for` prompt appears. Enter the text to find in file contents.
+- **File name** -- a glob pattern (e.g. `*.py`; `*` for all), matched against the file name only. `Up`/`Down` recall earlier patterns.
+- **Text** (`S` only) -- the text to look for.
+- **Case sensitive**, **Regular expression** (`S` only), **Hidden files and folders**, and, with ripgrep, **Skip .gitignore'd files** -- checkboxes (`Space` toggles, `Tab` moves); the choices are kept for the session.
 
-The file pattern uses Unix shell-style wildcards (matched against the filename only, not the path):
+With [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) on `PATH` the search uses it, which is much faster on large trees; otherwise it is done in Python. Binary files are skipped. Hidden files and folders are skipped unless the checkbox is set (`.git` always is).
 
 | Pattern   | Meaning                                          | Example              |
 | --------- | ------------------------------------------------ | -------------------- |
@@ -290,11 +351,7 @@ The file pattern uses Unix shell-style wildcards (matched against the filename o
 | `[seq]`   | Matches any character in *seq*                   | `[abc].py`           |
 | `[!seq]`  | Matches any character **not** in *seq*           | `[!.]cfg`            |
 
-Patterns do **not** support `**` (recursive globs) or path separators -- they match the base filename only.
-
-Search is implemented in pure Python -- no external tools required. Binary files are automatically skipped. Hidden directories (starting with `.`) are excluded. A spinner shows progress during search; press `ESC` to cancel.
-
-Results are displayed as a virtual filesystem tree (GREP) on the current panel. Navigate the results normally -- directories expand, `..` exits back to the real filesystem.
+The progress and the number of matches are shown in the bottom line; press `Esc` to stop and keep what was found. Results are displayed as a flat list of relative paths (GREP) on the current panel; `Enter` on a result goes to its directory with the cursor on the file, `..` goes back.
 
 Search works only on local filesystems.
 
@@ -349,22 +406,54 @@ Press `k` to open a modal listing every variable from the current process enviro
 | `Ctrl-R`                              | Refresh the env list               |
 | `Esc`                                 | Close the modal                    |
 
-### Command history (`Esc` `h`)
+### Command history
 
-In command-line mode (`;` or `:`), press `Esc` then `h` to open a history selector showing previously executed commands. Use `Up` / `Down` to browse, `Enter` to accept, `Esc` to cancel. History is persisted across sessions (up to 100 entries).
+In command-line mode (`;` or `:`), `Ctrl-R` searches the history and `Ctrl-P`/`Ctrl-N` walk it. `Esc` then `h` opens a history list: `Up` / `Down` to browse, `Enter` to accept, `Esc` to cancel. History is persisted across sessions (up to 100 entries).
 
-### Customizing menus
+### Configuration (`~/.xc/xc.conf`)
 
-xc is a single Python script. Menus and keymaps are defined at the bottom of the file as plain data -- just edit them to add your own editors, bookmarks, or commands:
+Keys, menus, bookmarks and the editor/viewer are configured in `~/.xc/xc.conf` (JSON), next to the [file associations](#file-associations-enter). xc re-reads the file when it changes; mistakes are reported in the bottom line and the rest of the file still applies. `Tools` → `Edit ~/.xc/xc.conf` opens it in your editor (and creates an example on first use).
 
-```python
-app.add_menu("editor", [
-    MenuItem("v", "vi", lambda: app.action_run("vi %F")),
-    MenuItem("c", "code", lambda: app.action_run("code %F")),
-])
+```json
+{
+  "editor": "vim %F",
+  "viewer": "bat --paging=always %F",
+  "pause": "error",
+  "keys": {
+    "k": "up",
+    "K": "env-viewer",
+    "ctrl-g": "pager:git log --oneline -30",
+    "F3": "menu:user",
+    "Y": null
+  },
+  "menus": {
+    "user": [
+      {"key": "s", "label": "git status", "cmd": "git status", "pager": true},
+      {"key": "z", "label": "zip tagged", "cmd": "zip -r archive.zip %m"},
+      {"label": "-"},
+      {"key": "t", "action": "sort-time"},
+      {"key": "b", "label": "Bookmarks", "menu": "bookmark"}
+    ]
+  },
+  "bookmarks": [
+    {"key": "w", "label": "work", "path": "~/work"},
+    {"key": "l", "label": "logs", "path": "/var/log"}
+  ]
+}
 ```
 
-There is no config file on purpose. The script **is** the config.
+| Key         | Meaning |
+| ----------- | ------- |
+| `editor`    | Command for `F4` (with [macros](#macros)) |
+| `viewer`    | Command for `F3` |
+| `pause`     | `never` (default), `error` or `always`: wait for a key after a `;` command |
+| `keys`      | Key → action. Keys: a character (`x`, `Y`, `-`), `F1`..`F12`, `Shift-F1`..`Shift-F12`, `Ctrl-A`..`Ctrl-Z`, `Up`, `Down`, `Left`, `Right`, `PgUp`, `PgDn`, `Home`, `End`, `Enter`, `Tab`, `Backspace`, `Space`, `Insert`, `Delete` (case-insensitive). Actions: a built-in action name, `menu:<name>`, `cmd:<command>` (runs on the terminal), `pager:<command>` (output in `less`), `bg:<command>` (background). `null` unbinds a key |
+| `menus`     | Menu name → items. A menu named like a built-in one (`command`, `edit/view`, `file`, `go`, `search`, `tools`, `help`) replaces it; `user` is the `F2` menu. Each item has `key` (one character), `label`, and one of `cmd` (with optional `"pager": true` or `"background": true`), `action`, `menu` (a submenu) or `path` (go to a directory). `{"label": "-"}` is a separator |
+| `bookmarks` | Items for the `b` menu (`key`, `label`, `path`); replaces the default list |
+
+The built-in action names are shown by `F1` and are: `up`, `down`, `page-up`, `page-down`, `half-page-up`, `half-page-down`, `top`, `bottom`, `enter`, `parent`, `switch-panel`, `back`, `dir-history`, `chdir`, `sync-panels`, `swap-panels`, `reload`, `tag`, `tag-all`, `untag-all`, `invert-tags`, `dir-size`, `view`, `edit`, `copy`, `move`, `mkdir`, `delete`, `rename`, `touch`, `chmod`, `copy-path`, `menu-bar`, `user-menu`, `command-menu`, `edit-menu`, `bookmarks`, `remotes`, `sort-menu`, `quick-search`, `filter`, `find-files`, `grep`, `shell`, `pager`, `main-screen`, `processes`, `path-viewer`, `env-viewer`, `edit-config`, `toggle-hidden`, `toggle-theme`, `sort-name`, `sort-ext`, `sort-size`, `sort-time`, `sort-reverse`, `help`, `quit`.
+
+The help screen (`F1`) lists the keys as they are bound, including yours, and the menus show each item's shortcut, so they stay in sync with your configuration.
 
 ### Virtual filesystems
 
@@ -533,7 +622,7 @@ This means editors, viewers, and any shell command work on remote files the same
 
 ## Macros
 
-Editor, view, and shell command modes (`;` and `:`) all support macro expansion. Macros are prefixed with `%` and let you refer to the current file, directory, or tagged selection in your commands.
+Editor, view, menu, key binding and shell command modes (`;` and `:`) all support macro expansion. Macros are prefixed with `%` and let you refer to the current file, directory, or tagged selection in your commands.
 
 | Macro | Description                                            |
 | ----- | ------------------------------------------------------ |
@@ -546,6 +635,7 @@ Editor, view, and shell command modes (`;` and `:`) all support macro expansion.
 | `%m`  | Tagged file names (space-separated, shell-quoted)      |
 | `%M`  | Tagged file full paths (space-separated, shell-quoted) |
 | `%&`  | Run command in the background (no terminal output)     |
+| `%%`  | A literal `%`                                          |
 
 ### Quoting
 
