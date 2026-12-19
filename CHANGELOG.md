@@ -6,6 +6,20 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.57] - 2026-12-19
+
+Re-release of 0.2.56, which did not reach PyPI because its tests needed the
+cloud SDKs.
+
+### Changed
+
+- New screenshot of the Turbo Vision layout in the README.
+
+### Fixed
+
+- The S3, GCS and Dropbox transfer tests are skipped when the SDK is not
+  installed.
+
 ## [0.2.56] - 2026-12-19
 
 ### Added
