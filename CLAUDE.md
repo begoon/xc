@@ -8,7 +8,7 @@ Single-file Python two-panel file manager with virtual filesystem support.
 
 ## Architecture
 
-- **VFS layer**: Abstract `VFS` base class with implementations: `LocalFS`, `TarFS`, `ZipFS`, `SevenZipFS`, `CompressedFS`, `JBaseFS`, `S3FS`, `GCSFS`, `OCIFS`, `GDriveFS`, `DropboxFS`, `SSHFS`, `GrepFS`
+- **VFS layer**: Abstract `VFS` base class with implementations: `LocalFS`, `TarFS`, `ZipFS`, `SevenZipFS`, `CompressedFS`, `JBaseFS`, `S3FS`, `GCSFS`, `OCIFS`, `GDriveFS`, `DropboxFS`, `SSHFS`, `SFTPFS`, `GrepFS`
 - **Panel**: File list panel with VFS stack for nested navigation
 - **App**: Top-level curses app managing two panels, menus, commands, keymaps
 
@@ -19,7 +19,7 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 
 ### Key conventions
 
-- VFS config files: `.s3`, `.gcs`, `.oci`, `.gdrive`, `.dropbox`, `.ssh` extensions with key=value content
+- VFS config files: `.s3`, `.gcs`, `.oci`, `.gdrive`, `.dropbox`, `.ssh`, `.sftp` extensions with key=value content
 - Macro expansion: `%f` (filename), `%F` (full path), `%x`/`%X` (without extension), `%m`/`%M` (tagged files), `%d`/`%D` (directory), `%&` (background)
 - `%F` on non-local VFS: downloads to temp, runs command, uploads back on success if file changed
 
@@ -42,9 +42,18 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 - Paths resolve by listing each parent (`_item()` -> `_children()`), cached in `_listing` (dir path -> {display name -> `GItem`}); `read_dir` always refreshes, writes/mkdir drop the parent listing
 - Duplicate names in a listing get ` (2)`, ` (3)`... before the extension, ordered by (name, createdTime, id) so they are stable (`_gdrive_unique_name`); `/` in names becomes `_`
 - Google-native files (`application/vnd.google-apps.*`, `GItem.native`) are exported: `gdrive_exports(cfg)` builds `GDriveFS.exports` (Google MIME -> (extension, export MIME)) from `export=<preset>` (`GDRIVE_EXPORT_PRESETS`: office/pdf/open/text) plus `export.<docs|sheets|slides|drawings>=<ext>` overrides validated against `GDRIVE_EXPORT_KINDS`; Apps Script/Jamboard use fixed `GDRIVE_EXPORT_FIXED`. `_display_name` appends the extension, `read_file` uses `export_media`, `write_file` refuses to overwrite native files, types without an export raise
-- `App.set_error` logs every non-empty status message (`status error: ...`) to `~/.xc/xc.log`
+- `App.set_error(msg)` / `App.show_info(msg)` -> `notify()`: logs (`status error: ...` / `status info: ...`) to `~/.xc/xc.log`, keeps the text in `err_msg` and queues it in `messages`. `run()` calls `flush_messages()` before each redraw: the queued messages (deduped, max 8, wrapped to 72) open one `OK` box via `open_dialog` (`Error`/red if any is an error, else `Information`; `dlg_center` centers the text). Nothing is drawn on the bottom line except `hint` (the Ctrl-C prompt). `Panel.on_info` reports `cancelled`
 - Shortcuts resolve to `shortcutDetails.targetId`/`targetMimeType` in `_to_item`, so folder shortcuts are enterable
 - All API calls use `supportsAllDrives=True` and `includeItemsFromAllDrives=True` for shared/team drives
+
+### SFTPFS
+
+- SFTP VFS via paramiko for SFTP-only accounts (`SSHFS` runs `ls`/`cat`/`python3` and needs a shell), config extension `.sftp`, label `SFTP`
+- `sftp_config()` reads `host` (required; name or `~/.ssh/config` alias), `user`, `port`, `identity`, `root`; `sftp_connect_args()` merges it with `paramiko.SSHConfig` (file wins), supports `ProxyCommand`, refuses `ProxyJump`
+- `sftp_load_key()`: paramiko reads only OpenSSH/PKCS#1, so PKCS#8 (`BEGIN PRIVATE KEY`) keys are converted via `cryptography`; passed as `pkey`, agent and `look_for_keys` still on. `AutoAddPolicy` + system known_hosts = accept-new
+- `sftp()` reconnects when the transport dropped; paths are `root/path` (`.` when no root)
+- `read_file`: `getfo` into `ProgressWriter`; `write_file`: `putfo` to `.xc-copy-<pid>-<name>` then `posix_rename` (fallback remove + rename), temp removed on any exception (cancel). mtimes far in the future (`Jan 1 0001` wrapped) count as unknown
+- Tests: `tests/test_sftp.py` runs a local paramiko SFTP-only server and logs in with a PKCS#8 key
 
 ### DropboxFS
 
@@ -65,7 +74,7 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 
 ### Error messages
 
-- `error_text(e)` turns exceptions into short status-line text: Google `HttpError` -> `"<status>: <Google message>"`, Dropbox `ApiError` -> `user_message_text` or the union tag path (`dropbox: path/not_found`), anything else `str(e)`. Used by `Panel.report_error` and the `set_error(...)` exception sites; the log keeps the full exception.
+- `error_text(e)` turns exceptions into short message-box text: Google `HttpError` -> `"<status>: <Google message>"`, Dropbox `ApiError` -> `user_message_text` or the union tag path (`dropbox: path/not_found`), anything else `str(e)`. Used by `Panel.report_error` and the `set_error(...)` exception sites; the log keeps the full exception.
 
 ### SevenZipFS
 

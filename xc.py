@@ -8,6 +8,7 @@
 #   "google-api-python-client",
 #   "google-auth",
 #   "dropbox",
+#   "paramiko",
 # ]
 # ///
 """xc - two-panel console file manager."""
@@ -36,6 +37,7 @@ import sys
 import tarfile
 import tempfile
 import termios
+import textwrap
 import time
 import tty
 import unicodedata
@@ -3917,6 +3919,280 @@ class SSHFS(VFS):
         self.host = ""
 
 
+def sftp_config(filename: str) -> dict[str, str]:
+    """Read a ``.sftp`` remote: ``host`` (a name or an ``~/.ssh/config``
+    alias) and optional ``user``, ``port``, ``identity``, ``root``."""
+    cfg: dict[str, str] = {}
+    with open(filename) as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, val = line.partition("=")
+            if not sep:
+                key, _, val = line.partition(" ")
+            cfg[key.strip().lower()] = val.strip()
+    if not cfg.get("host"):
+        raise OSError(f"no host specified in {filename}")
+    return cfg
+
+
+def sftp_load_key(path: str):
+    """Load an unencrypted private key for paramiko. paramiko reads only
+    the OpenSSH and PKCS#1 formats; PKCS#8 (``BEGIN PRIVATE KEY``), which
+    ssh accepts too, is converted through ``cryptography``."""
+    import paramiko
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+
+    try:
+        return paramiko.PKey.from_path(path)
+    except Exception:
+        pass
+    with open(path, "rb") as f:
+        data = f.read()
+    try:
+        key = serialization.load_pem_private_key(data, password=None)
+    except Exception:
+        key = serialization.load_ssh_private_key(data, password=None)
+    text = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.OpenSSH,
+        serialization.NoEncryption(),
+    ).decode()
+    if isinstance(key, rsa.RSAPrivateKey):
+        cls = paramiko.RSAKey
+    elif isinstance(key, ec.EllipticCurvePrivateKey):
+        cls = paramiko.ECDSAKey
+    elif isinstance(key, ed25519.Ed25519PrivateKey):
+        cls = paramiko.Ed25519Key
+    else:
+        raise OSError(f"{path}: unsupported key type")
+    return cls.from_private_key(io.StringIO(text))
+
+
+def sftp_connect_args(cfg: dict[str, str]) -> dict:
+    """Merge the remote file with ``~/.ssh/config`` (the file wins) into
+    paramiko ``SSHClient.connect`` arguments."""
+    import paramiko
+
+    alias = cfg["host"]
+    ssh_cfg: dict = {}
+    path = os.path.expanduser("~/.ssh/config")
+    if os.path.isfile(path):
+        ssh_cfg = paramiko.SSHConfig.from_path(path).lookup(alias)
+    if ssh_cfg.get("proxyjump"):
+        raise OSError(f"{alias}: ProxyJump is not supported for SFTP remotes")
+    args: dict = {
+        "hostname": ssh_cfg.get("hostname", alias),
+        "port": int(cfg.get("port") or ssh_cfg.get("port") or 22),
+        "username": cfg.get("user") or ssh_cfg.get("user") or None,
+        "allow_agent": True,
+        "look_for_keys": True,
+        "timeout": 20,
+        "banner_timeout": 20,
+        "auth_timeout": 20,
+    }
+    keys = [_expand_home(cfg["identity"])] if cfg.get("identity") else []
+    keys += [os.path.expanduser(k) for k in ssh_cfg.get("identityfile", [])]
+    keys = [k for k in keys if os.path.isfile(k)]
+    if keys:
+        # The configured key first; others are tried by look_for_keys and
+        # the agent.
+        try:
+            args["pkey"] = sftp_load_key(keys[0])
+        except Exception as e:
+            log.info("sftp: cannot load %s: %s", keys[0], e)
+            args["key_filename"] = keys
+    if ssh_cfg.get("proxycommand"):
+        args["sock"] = paramiko.ProxyCommand(ssh_cfg["proxycommand"])
+    return args
+
+
+class SFTPFS(VFS):
+    """SFTP virtual filesystem (paramiko). Works with SFTP-only accounts
+    (no shell on the server), unlike SSHFS, which runs commands."""
+
+    label = "SFTP"
+
+    def __init__(self) -> None:
+        self.cfg: dict[str, str] = {}
+        self.root = ""
+        self._client = None
+        self._sftp = None
+
+    def probe(self, header: bytes, filename: str) -> bool:
+        if not filename.lower().endswith(".sftp"):
+            return False
+        text = header.decode(errors="ignore")
+        return "host=" in text or "host " in text
+
+    def enter(self, header: bytes, filename: str, cwd: str = "") -> VFS:
+        fs = SFTPFS()
+        fs.cfg = sftp_config(filename)
+        fs.root = fs.cfg.get("root", "").rstrip("/")
+        fs._connect()
+        return fs
+
+    def _connect(self) -> None:
+        import paramiko
+
+        args = sftp_connect_args(self.cfg)
+        client = paramiko.SSHClient()
+        client.load_system_host_keys()
+        # Like ssh's StrictHostKeyChecking=accept-new: unknown hosts are
+        # trusted, a changed key of a known host is refused.
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        try:
+            client.connect(**args)
+            self._sftp = client.open_sftp()
+        except BaseException as e:
+            client.close()
+            if isinstance(e, Exception):
+                raise OSError(
+                    f"SFTP connection to {self.cfg['host']} failed: {e}"
+                ) from e
+            raise
+        self._client = client
+
+    def sftp(self):
+        """The SFTP session, reconnected if the connection dropped."""
+        transport = self._client.get_transport() if self._client else None
+        if self._sftp is None or not (transport and transport.is_active()):
+            self.leave_connection()
+            self._connect()
+        return self._sftp
+
+    def _path(self, path: str) -> str:
+        path = path.strip("/")
+        if self.root:
+            return f"{self.root}/{path}" if path else self.root
+        return path or "."
+
+    def read_dir(self, path: str) -> list[VFile]:
+        sftp = self.sftp()
+        remote = self._path(path)
+        files: list[VFile] = []
+        for a in sftp.listdir_attr(remote):
+            if a.filename in (".", ".."):
+                continue
+            mode = a.st_mode or 0
+            link_target = ""
+            if stat.S_ISLNK(mode):
+                file_type = FILE_TYPE_SYMLINK
+                with contextlib.suppress(OSError):
+                    link_target = sftp.readlink(f"{remote}/{a.filename}") or ""
+            elif stat.S_ISDIR(mode):
+                file_type = FILE_TYPE_DIR
+            else:
+                file_type = FILE_TYPE_FILE
+            mtime = a.st_mtime or 0
+            if mtime > time.time() + 5 * 366 * 86400:
+                mtime = 0  # e.g. "Jan 1 0001" wrapped around: unknown
+            files.append(
+                VFile(
+                    name=a.filename,
+                    size=a.st_size or 0,
+                    file_type=file_type,
+                    mod_time=float(mtime) if mtime > 0 else 0.0,
+                    executable=file_type == FILE_TYPE_FILE
+                    and bool(mode & 0o111),
+                    link_target=link_target,
+                    mode=stat.S_IMODE(mode) if mode else None,
+                )
+            )
+        return sort_files(files)
+
+    def read_file(self, path: str) -> io.IOBase:
+        # getfo writes through ProgressWriter, whose transfer hook shows
+        # progress and raises OpCancelled when the user cancels.
+        buf = ProgressWriter()
+        self.sftp().getfo(self._path(path), buf)
+        buf.seek(0)
+        return buf
+
+    def write_file(self, path: str, data: io.IOBase) -> None:
+        """Upload to a temp file next to the target, then rename it over the
+        target, so a cancelled or broken upload leaves the target as is."""
+        sftp = self.sftp()
+        target = self._path(path)
+        parent, _, name = target.rpartition("/")
+        tmp = f"{parent + '/' if parent else ''}.xc-copy-{os.getpid()}-{name}"
+        src = upload_source(data)
+        try:
+            sftp.putfo(src, tmp, file_size=stream_size(src), confirm=True)
+            try:
+                sftp.posix_rename(tmp, target)
+            except OSError:
+                # Servers without posix-rename refuse to replace a file.
+                with contextlib.suppress(OSError):
+                    sftp.remove(target)
+                sftp.rename(tmp, target)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                sftp.remove(tmp)
+            raise
+
+    def mkdir_all(self, path: str) -> None:
+        sftp = self.sftp()
+        current = self.root
+        for part in path.strip("/").split("/"):
+            if not part:
+                continue
+            current = f"{current}/{part}" if current else part
+            try:
+                if stat.S_ISDIR(sftp.stat(current).st_mode or 0):
+                    continue
+                raise OSError(f"not a directory: {current}")
+            except FileNotFoundError:
+                sftp.mkdir(current)
+
+    def get_metadata(self, path: str) -> FileMetadata:
+        sftp = self.sftp()
+        remote = self._path(path)
+        a = sftp.lstat(remote)
+        mode = a.st_mode or 0
+        link = sftp.readlink(remote) if stat.S_ISLNK(mode) else None
+        return FileMetadata(
+            mode=stat.S_IMODE(mode) if mode else None,
+            atime_ns=int(a.st_atime) * 1_000_000_000 if a.st_atime else None,
+            mtime_ns=int(a.st_mtime) * 1_000_000_000 if a.st_mtime else None,
+            link_target=link,
+        )
+
+    def set_metadata(self, path: str, metadata: FileMetadata) -> None:
+        sftp = self.sftp()
+        remote = self._path(path)
+        if metadata.link_target is not None:
+            return  # SFTP has no lchmod/lutimes
+        if metadata.mode is not None:
+            sftp.chmod(remote, metadata.mode)
+        if metadata.mtime_ns is not None:
+            atime = metadata.atime_ns or metadata.mtime_ns
+            sftp.utime(
+                remote,
+                (atime // 1_000_000_000, metadata.mtime_ns // 1_000_000_000),
+            )
+
+    def write_symlink(self, path: str, target: str) -> None:
+        sftp = self.sftp()
+        remote = self._path(path)
+        with contextlib.suppress(FileNotFoundError):
+            sftp.remove(remote)
+        sftp.symlink(target, remote)
+
+    def leave_connection(self) -> None:
+        for obj in (self._sftp, self._client):
+            with contextlib.suppress(Exception):
+                if obj is not None:
+                    obj.close()
+        self._sftp = None
+        self._client = None
+
+    def leave(self) -> None:
+        self.leave_connection()
+
+
 class GrepFS(VFS):
     label = "GREP"
 
@@ -3999,6 +4275,7 @@ class Panel:
         self.fs = fs
         self.probes = probes
         self.on_error = on_error
+        self.on_info: Callable[[str], None] | None = None
         self.on_exec = on_exec
         self.on_run = on_run
         self.on_progress = on_progress
@@ -4247,7 +4524,7 @@ class Panel:
                 ):
                     shutil.copyfileobj(ProgressReader(inp), out)
             except OpCancelled:
-                self.on_error("cancelled")
+                (self.on_info or self.on_error)("cancelled")
                 return True
             finally:
                 if self.end_transfer:
@@ -5015,6 +5292,7 @@ EXT_COLORS: dict[str, int] = {
     ".dropbox": CP_EXT_REMOTE,
     ".oci": CP_EXT_REMOTE,
     ".ssh": CP_EXT_REMOTE,
+    ".sftp": CP_EXT_REMOTE,
     ".tar": CP_EXT_ARCHIVE,
     ".tgz": CP_EXT_ARCHIVE,
     ".tbz2": CP_EXT_ARCHIVE,
@@ -5243,6 +5521,7 @@ class App:
         self.dlg_hist_keys: list[str] = []  # history key per field ("" = none)
         self.dlg_hist_idx = -1
         self.dlg_saved: list[str] = []
+        self.dlg_center = False  # message box: centered text
         self.menus: dict[str, Menu] = {}
         self.menu_active = ""
         self.menu_cursor = 0
@@ -5308,6 +5587,7 @@ class App:
             GDriveFS(),
             DropboxFS(),
             SSHFS(),
+            SFTPFS(),
         ]
 
         self.panels = [
@@ -5337,6 +5617,7 @@ class App:
             panel.transfer = self.transfer
             panel.end_transfer = self.end_transfer
             panel.on_chdir = self.note_dir
+            panel.on_info = self.show_info
 
         if saved:
             self.input_history = saved.input_history
@@ -6047,7 +6328,7 @@ class App:
         items = self.dynamic_menu(name)
         if items is not None:
             if not items:
-                self.set_error("directory history is empty")
+                self.show_info("directory history is empty")
                 return
             self.add_menu(name, items)
         if name not in self.menus or not self.menus[name].items:
@@ -6133,7 +6414,7 @@ class App:
     def action_back(self) -> None:
         p = self.panels[self.active]
         if not p.prev_dir:
-            self.set_error("no previous directory")
+            self.show_info("no previous directory")
             return
         here = p.local_dir()
         old = p.prev_dir
@@ -6219,14 +6500,14 @@ class App:
             else paths[0]
         )
         how = copy_to_clipboard(text)
-        self.set_error(f"copied ({how}): {text}")
+        self.show_info(f"copied ({how}): {text}")
 
     def action_toggle_hidden(self) -> None:
         self.show_hidden = not self.show_hidden
         for p in self.panels:
             p.show_hidden = self.show_hidden
             p.reload()
-        self.set_error(
+        self.show_info(
             "dot files shown" if self.show_hidden else "dot files hidden"
         )
 
@@ -6390,6 +6671,7 @@ class App:
         self.dlg_hist_keys = keys
         self.dlg_hist_idx = -1
         self.dlg_saved = []
+        self.dlg_center = False
 
     def close_dialog(self) -> None:
         self.dlg_checks = []
@@ -6635,10 +6917,56 @@ class App:
 
     # -- Error --
 
+    # Messages are shown in a modal box with an OK button: red for errors,
+    # the regular dialog colors for information. They are queued and shown
+    # together before the next redraw, so a group operation that fails on
+    # many files gives one box. err_msg keeps the last one (tests, log).
+    messages: tuple[tuple[str, bool], ...] = ()
+    hint = ""  # transient key hint on the bottom line (Ctrl-C)
+
     def set_error(self, msg: str) -> None:
-        if msg:
-            log.info("status error: %s", msg)
+        self.notify(msg, error=True)
+
+    def show_info(self, msg: str) -> None:
+        self.notify(msg, error=False)
+
+    def notify(self, msg: str, error: bool) -> None:
         self.err_msg = msg
+        if not msg:
+            return
+        log.info("status %s: %s", "error" if error else "info", msg)
+        self.messages = (*self.messages, (msg, error))
+
+    def flush_messages(self) -> None:
+        """Open the queued messages as one message box (unless a dialog
+        is already open; then they wait for it to close)."""
+        if not self.messages or self.dlg_active:
+            return
+        queued, self.messages = self.messages, ()
+        error = any(e for _, e in queued)
+        texts: list[str] = []
+        for text, _ in queued:
+            if text not in texts:
+                texts.append(text)
+        more = len(texts) - 8
+        h, w = self.scr.getmaxyx()
+        width = max(20, min(72, w - 14))
+        lines: list[str] = []
+        for text in texts[:8]:
+            for part in text.split("\n"):
+                lines += textwrap.wrap(part, width) or [""]
+        if more > 0:
+            lines.append(f"... and {more} more")
+        self.open_dialog(
+            title="Error" if error else "Information",
+            labels=[],
+            initials=[],
+            buttons=["OK"],
+            action=None,
+            message="\n".join(lines),
+            danger=error,
+        )
+        self.dlg_center = True
 
     def show_progress(self, msg: str) -> None:
         """Refresh the status line before a blocking operation."""
@@ -6728,7 +7056,7 @@ class App:
         """Report the outcome of a finished group operation."""
         self.end_progress()
         if self.op_cancelled:
-            self.set_error("cancelled")
+            self.show_info("cancelled")
         self.op_cancelled = False
 
     # -- State --
@@ -6754,7 +7082,7 @@ class App:
         self.theme = THEMES[(i + 1) % len(THEMES)]
         init_colors(self.theme)
         self.scr.clear()
-        self.set_error(f"theme: {self.theme}")
+        self.show_info(f"theme: {self.theme}")
 
     # -- Macro expansion --
 
@@ -7082,11 +7410,11 @@ class App:
             p.cursor = prev.cursor
             p.offset = prev.offset
             p.load_dir()
-            self.set_error("no matches found")
+            self.show_info("no matches found")
         elif cancelled:
-            self.set_error(f"search stopped, {len(gfs.results)} matches")
+            self.show_info(f"search stopped, {len(gfs.results)} matches")
         else:
-            self.set_error(f"{len(gfs.results)} matches")
+            self.show_info(f"{len(gfs.results)} matches")
 
     # -- Actions --
 
@@ -7608,22 +7936,22 @@ class App:
             msg = f"{key}: logged out"
         for p in self.panels:
             p.leave_session(key)
-        self.set_error(msg)
+        self.show_info(msg)
 
     def action_remotes(self) -> None:
         remotes_dir = os.path.join(os.path.expanduser("~"), ".xc", "remotes")
         if not os.path.isdir(remotes_dir):
-            self.set_error("no remotes directory")
+            self.show_info("no remotes directory")
             return
         files = sorted(
             f
             for f in os.listdir(remotes_dir)
             if os.path.isfile(os.path.join(remotes_dir, f))
             and f.rsplit(".", 1)[-1]
-            in ("s3", "gcs", "oci", "gdrive", "dropbox", "ssh")
+            in ("s3", "gcs", "oci", "gdrive", "dropbox", "ssh", "sftp")
         )
         if not files:
-            self.set_error("no remotes found")
+            self.show_info("no remotes found")
             return
         keys = "abcdefghijklmnopqrstuvwxyz"
         items: list[MenuItem] = []
@@ -7717,7 +8045,7 @@ class App:
         except OSError as e:
             self.set_error(error_text(e))
             return
-        self.set_error(f"started in background: {cmd}")
+        self.show_info(f"started in background: {cmd}")
 
     def pause_after_run(self, rc: int) -> None:
         """Wait for a key on the terminal after a command when ``pause`` in
@@ -7761,7 +8089,7 @@ class App:
         except OpCancelled:
             self.op_cancelled = False
             self.end_progress()
-            self.set_error("download cancelled")
+            self.show_info("download cancelled")
             return
         except Exception as e:
             self.end_progress()
@@ -7812,14 +8140,14 @@ class App:
                     finally:
                         self.end_progress()
                 if (content_changed or mode_changed) and isinstance(
-                    p.fs, SSHFS
+                    p.fs, (SSHFS, SFTPFS)
                 ):
                     p.fs.set_metadata(remote_path, local_metadata(tmp_path))
             else:
                 self.set_error(f"error: exit code = {rc}")
         except OpCancelled:
             self.op_cancelled = False
-            self.set_error("upload cancelled; the remote file is unchanged")
+            self.show_info("upload cancelled; the remote file is unchanged")
         except Exception as e:
             self.set_error(error_text(e))
         finally:
@@ -7852,9 +8180,9 @@ class App:
             if fire_and_forget:
                 self.pause_after_run(rc)
             if rc != 0:
-                self.err_msg = f"error: exit code = {rc}"
+                self.set_error(f"error: exit code = {rc}")
         except Exception as e:
-            self.err_msg = str(e)
+            self.set_error(str(e))
 
         # Resume curses
         self.scr.refresh()
@@ -8370,11 +8698,11 @@ class App:
             return
 
         if self.cmd_mode == 0:
-            if self.err_msg:
+            if self.hint:
                 self.draw_string(
                     x,
                     y,
-                    self.err_msg,
+                    self.hint,
                     w,
                     curses.color_pair(CP_ERR) | curses.A_BOLD,
                 )
@@ -8960,9 +9288,9 @@ class App:
                 self.proc_kill_confirm = 0
                 try:
                     os.kill(pid, 9)
-                    self.err_msg = f"sent SIGKILL to pid {pid}"
+                    self.show_info(f"sent SIGKILL to pid {pid}")
                 except OSError as e:
-                    self.err_msg = f"kill {pid} failed: {e}"
+                    self.set_error(f"kill {pid} failed: {e}")
                 self.reload_processes()
             else:
                 self.proc_kill_confirm = 0
@@ -9254,7 +9582,11 @@ class App:
 
         if has_msg:
             for i, ml in enumerate(msg_lines):
-                la = (attr | curses.A_BOLD) if i == 0 else attr
+                if self.dlg_center:  # message box: centered plain text
+                    la = attr
+                    ml = " " * max((interior_w - text_width(ml)) // 2, 0) + ml
+                else:
+                    la = (attr | curses.A_BOLD) if i == 0 else attr
                 self.draw_string(
                     interior_x, row_y + msg_r + i, ml, interior_w, la
                 )
@@ -10308,6 +10640,7 @@ class App:
         curses.set_escdelay(25)
         curses.raw()
         while True:
+            self.flush_messages()
             self.draw()
             self.scr.refresh()
             # Wake up periodically while an OAuth login is live so the
@@ -10323,12 +10656,12 @@ class App:
                     self.do_save_state()
                     break
                 self.ctrl_c_pending = True
-                self.err_msg = "press Ctrl-C again to terminate"
+                self.hint = "press Ctrl-C again to terminate"
                 continue
             if key == curses.KEY_RESIZE:
                 continue  # redrawn at the new size
             self.ctrl_c_pending = False
-            # A message stays until the next key, so it is never stale.
+            self.hint = ""
             self.err_msg = ""
             self.refresh_config()
             try:
@@ -10337,7 +10670,7 @@ class App:
                 # Safety net: every transfer catches its own cancel.
                 self.op_cancelled = False
                 self.end_progress()
-                self.set_error("cancelled")
+                self.show_info("cancelled")
 
 
 # ---------------------------------------------------------------------------

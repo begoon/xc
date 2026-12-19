@@ -98,6 +98,10 @@ Each panel has column headers (the sorted column is marked with `↑`/`↓`), a 
 
 On first launch, the active panel opens in the current working directory and the other panel opens in your home directory. These defaults also apply when a panel’s saved directory is missing.
 
+### Messages
+
+Errors (a failed copy, a missing directory, a non-zero exit code) are shown in a red message box, and information (`dot files hidden`, `12 matches`, `cancelled`) in a gray one; `Enter`, `Space` or `Esc` closes it. Messages that arrive together, such as the errors of a group copy, are shown in one box.
+
 ### Menu bar and function keys
 
 `F9` opens the menu bar (`File`, `Edit`, `Go`, `Search`, `Tools`, `Options`, `Help`); `Left`/`Right` move between the menus, a letter or `Enter` picks an item, `Esc` closes. `Esc` followed by a menu's first letter (`Alt-F`, `Alt-G`, ... in terminals that send `Esc` for `Alt`) opens that menu directly. Menu items show their keyboard shortcut on the right; items with `►` open a submenu.
@@ -247,7 +251,7 @@ Press `b` to open the **bookmark** menu for quick jumps to common directories: h
 
 ### Remotes (`r`)
 
-Press `r` to open the **remote** menu. This scans `~/.xc/remotes/` for VFS config files (`.s3`, `.gcs`, `.oci`, `.gdrive`, `.dropbox`, `.ssh`) and presents them as a selector. Choosing a remote opens it on the active panel, just like pressing `Enter` on a VFS config file.
+Press `r` to open the **remote** menu. This scans `~/.xc/remotes/` for VFS config files (`.s3`, `.gcs`, `.oci`, `.gdrive`, `.dropbox`, `.ssh`, `.sftp`) and presents them as a selector. Choosing a remote opens it on the active panel, just like pressing `Enter` on a VFS config file.
 
 This lets you keep all your remote connections in one place and access them from any directory without navigating to where the config files live.
 
@@ -260,6 +264,7 @@ Example setup:
   storage.oci
   shared-drive.gdrive
   webserver.ssh
+  hosting.sftp
 ```
 
 ### Editor (`e`) and view (`F3`, `F4`)
@@ -294,7 +299,7 @@ Example setup:
 | `cmd`   | Command to run, with [macros](#macros) (`%F` full path, `%f` name, `%x` name without extension, ...) |
 | `pager` | `true` pipes the output through `less` like `:`; default `false` runs it in the terminal like `;`    |
 
-Entries are checked top to bottom, so a configured extension also overrides a built-in association (e.g. your own `.pdf` viewer). xc re-reads the file when it changes, so no restart is needed; an invalid file is reported in the status line. On a remote VFS, `%F` is a temporary local copy that is uploaded back if the command changes it (see [Remote file editing](#remote-file-editing)).
+Entries are checked top to bottom, so a configured extension also overrides a built-in association (e.g. your own `.pdf` viewer). xc re-reads the file when it changes, so no restart is needed; an invalid file is reported in an error box. On a remote VFS, `%F` is a temporary local copy that is uploaded back if the command changes it (see [Remote file editing](#remote-file-editing)).
 
 ### Running shell commands
 
@@ -305,7 +310,7 @@ There are two command-line modes:
 | `;` | **Direct** | Run a command interactively in the terminal    |
 | `:` | **Piped**  | Run a command; output is piped through `less`  |
 
-Both modes expand [macros](#macros) (`%f`, `%F`, `%m`, ...). The command runs in the active panel's current directory (inside an archive or a remote, in the local directory it was opened from). If the command exits with a non-zero code, the error is shown in the bottom line. A trailing `&` (or `%&`) runs the command in the background without terminal output. Afterwards both panels are reloaded (the other one only when it is a local directory).
+Both modes expand [macros](#macros) (`%f`, `%F`, `%m`, ...). The command runs in the active panel's current directory (inside an archive or a remote, in the local directory it was opened from). If the command exits with a non-zero code, the exit code is shown in an error box. A trailing `&` (or `%&`) runs the command in the background without terminal output. Afterwards both panels are reloaded (the other one only when it is a local directory).
 
 | Key (command line)  | Action                                                     |
 | ------------------- | ---------------------------------------------------------- |
@@ -355,7 +360,7 @@ With [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) on `PATH` the searc
 | `[seq]`   | Matches any character in *seq*                   | `[abc].py`           |
 | `[!seq]`  | Matches any character **not** in *seq*           | `[!.]cfg`            |
 
-The progress and the number of matches are shown in the bottom line; press `Esc` to stop and keep what was found. Results are displayed as a flat list of relative paths (GREP) on the current panel; `Enter` on a result goes to its directory with the cursor on the file, `..` goes back.
+The progress is shown in the bottom line and the number of matches in a message box at the end; press `Esc` to stop and keep what was found. Results are displayed as a flat list of relative paths (GREP) on the current panel; `Enter` on a result goes to its directory with the cursor on the file, `..` goes back.
 
 Search works only on local filesystems.
 
@@ -416,7 +421,7 @@ In command-line mode (`;` or `:`), `Ctrl-R` searches the history and `Ctrl-P`/`C
 
 ### Configuration (`~/.xc/xc.conf`)
 
-Keys, menus, bookmarks and the editor/viewer are configured in `~/.xc/xc.conf` (JSON), next to the [file associations](#file-associations-enter). xc re-reads the file when it changes; mistakes are reported in the bottom line and the rest of the file still applies. `Tools` → `Edit ~/.xc/xc.conf` opens it in your editor (and creates an example on first use).
+Keys, menus, bookmarks and the editor/viewer are configured in `~/.xc/xc.conf` (JSON), next to the [file associations](#file-associations-enter). xc re-reads the file when it changes; mistakes are reported in an error box and the rest of the file still applies. `Tools` → `Edit ~/.xc/xc.conf` opens it in your editor (and creates an example on first use).
 
 ```json
 {
@@ -479,6 +484,7 @@ Entering certain files opens them as virtual directories:
 | `.gdrive`                                         | GDrive  | Browse Google Drive folders             |
 | `.dropbox`                                        | Dropbox | Browse Dropbox via its API              |
 | `.ssh`                                            | SSH     | Browse remote servers over SSH          |
+| `.sftp`                                           | SFTP    | Browse SFTP-only accounts (hosting)     |
 
 Office documents (`.docx`, `.xlsx`, `.pptx` and OpenDocument `.odt`, `.ods`, `.odp`) are ZIP containers: `Enter` opens them like a zip archive to browse their XML, media and other parts (only if the file really is a ZIP; encrypted Office files are not). 7z archives are read through the 7-Zip command line program (`7zz`, `7z` or `7za` on `PATH`, e.g. `brew install sevenzip` or `apt install 7zip`); without it `.7z` files fall through to the associations.
 
@@ -500,7 +506,7 @@ Archives (tar, zip, 7z, RAR, Office, `.gz`/`.bz2`/`.xz`) inside another archive 
 
 jBASE hashed files (J3, J4, JP and JR, as TAFC writes them) are recognised by their content, not their name. `Enter` shows each record as a directory named by its key. Inside are its attributes, numbered from 1: an attribute with several values is a directory of values, and a value with several subvalues is a directory of subvalues. Numbers are zero padded so that they sort in order. In key names `/`, `%` and control characters are shown as `%XX`. The view is read-only, and works for files on the local disk only.
 
-VFS config files (`.s3`, `.gcs`, `.oci`, `.gdrive`, `.dropbox`, `.ssh`) are simple `key=value` text files. The path header shows the VFS type, e.g. `~/servers/prod.ssh (SSH)`.
+VFS config files (`.s3`, `.gcs`, `.oci`, `.gdrive`, `.dropbox`, `.ssh`, `.sftp`) are simple `key=value` text files. The path header shows the VFS type, e.g. `~/servers/prod.ssh (SSH)`.
 
 **S3 example** (`production.s3`):
 
@@ -613,6 +619,17 @@ port=22
 ```
 
 Only `host` is required. All other fields are optional -- SSH will pick them up from `~/.ssh/config`. The `host` value can be an SSH config alias. The `identity` path supports `~`, `$HOME`, and `$(HOME)` prefixes.
+
+An `.ssh` remote runs commands on the server (`ls`, `cat`, and `python3` for uploads), so it needs shell access. For accounts that allow SFTP only, such as most web hosting (the server answers "exec request failed" to `ssh host ls`), use an `.sftp` remote.
+
+**SFTP example** (`hosting.sftp`):
+
+```text
+kind=sftp
+host=my-hosting
+```
+
+`host` is a host name or an `~/.ssh/config` alias, whose `HostName`, `User`, `Port`, `IdentityFile` and `ProxyCommand` are used (`ProxyJump` is not supported). Optional keys: `user`, `port`, `identity` (they override the SSH config) and `root` (the remote directory shown as the top level). Keys in OpenSSH, PEM and PKCS#8 (`BEGIN PRIVATE KEY`) format work, as do keys in the SSH agent; passphrase-protected key files only through the agent. Unknown host keys are accepted, a changed key of a host in `~/.ssh/known_hosts` is refused. Uploads go to a temporary file that is renamed over the target when complete, so a cancelled upload leaves the target as it was; modes and times are copied, as with SSH. The connection uses paramiko and is reopened when it drops.
 
 ### Remote file editing
 

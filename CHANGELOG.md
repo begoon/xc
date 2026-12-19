@@ -6,6 +6,20 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- SFTP remotes (`.sftp`) for accounts that allow SFTP only, such as web
+  hosting, where an `.ssh` remote cannot run commands. `host` can be an
+  `~/.ssh/config` alias; PKCS#8 keys (`BEGIN PRIVATE KEY`) work. Uploads
+  are atomic and cancellable, like SSH.
+
+### Changed
+
+- Messages are shown in a modal box with an `OK` button instead of the
+  bottom line: errors in a red box, information in the regular gray one.
+  Messages that arrive together (for example the errors of a group copy)
+  share one box.
+
 ## [0.2.58] - 2026-12-19
 
 ### Changed
