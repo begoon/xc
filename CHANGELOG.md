@@ -6,6 +6,12 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The input history list in dialogs no longer pops up by itself: `Down`
+  opens it on the newest entry and walks to older ones, `Up` goes back and
+  closes it, `Enter` keeps the entry, `Esc` restores the typed text.
+
 ## [0.2.57] - 2026-12-19
 
 Re-release of 0.2.56, which did not reach PyPI because its tests needed the

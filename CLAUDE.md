@@ -157,7 +157,7 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 - Copy/move: single file shows two fields (`from:` / `to:`); tagged shows one (`to:`) with a `Copy 3 tagged files to:` message. `_exec_copy_move()` runs the operation.
 - Delete uses a red dialog (`danger=True`, `CP_DLG_RED`) with a confirmation message and `Delete`/`Cancel` buttons — no input field.
 - Dialog state on `App`: `dlg_active`, `dlg_title`, `dlg_message`, `dlg_labels`, `dlg_fields`, `dlg_cursors`, `dlg_buttons`, `dlg_focus`, `dlg_danger`, `dlg_action`, `dlg_hist_keys`/`dlg_hist_idx`/`dlg_saved`.
-- `handle_dialog_key`: `Tab`/`Shift-Tab` cycle focus over fields then buttons; `Enter` confirms (or cancels on the last button); `ESC` cancels; `Left`/`Right` switch buttons; on any field with a history key `Up`/`Down` walk that field's history (readline-style: first `Up` = most recent). Convention: the last button cancels, any other confirms.
+- `handle_dialog_key`: `Tab`/`Shift-Tab` cycle focus over fields then buttons; `Enter` confirms (or cancels on the last button); `ESC` cancels; `Left`/`Right` switch buttons; on a field with history, `Down` opens/walks the history list (see below); with the list closed `Up` moves to the previous field. Convention: the last button cancels, any other confirms.
 
 ### Per-field input history
 
@@ -165,7 +165,7 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 - `input_history: dict[str, list[str]]` is persisted in `~/.xc/xc.json`. Legacy two-slot `copy_history` is migrated on load to `copy.src` / `copy.dst`. `add_input_history(key, val)` maintains a list.
 - Keys in use: copy/move single file → `copy.src`, `copy.dst`; tagged → `copy.dst`; `show_prompt` → `prompt.<slug>` via `slugify(title)` (e.g. mkdir → `prompt.mkdir`, rename → `prompt.rename_to`), so each prompt type has independent recall.
 - `_dlg_history_items` returns the focused field's recent entries (newest-first, up to 8, unfiltered — pre-filled field text is NOT used as a filter); `_dlg_history_prev`/`_dlg_history_next` navigate them.
-- When the focused field has history, a dropdown is drawn below the dialog box (`_draw_dlg_history`, with its own shadow) showing the entries; the active entry is highlighted while navigating with `Up`/`Down`. This makes available history visible without pressing a key.
+- The history list (`_draw_dlg_history`, below the dialog with its own shadow) is shown only while open (`dlg_hist_idx >= 0`). `_dlg_history_down`: the first `Down` opens it on the newest entry (saving the typed text in `dlg_saved`), later ones go older; `_dlg_history_up` goes newer and closes above the newest, restoring the typed text. While open, `Enter` keeps the entry and `Esc` restores the typed text; both close only the list (`_dlg_history_close`). Typing or `Tab` closes it keeping the text.
 - `draw_dialog` centers the box, computes size from content, draws the shadow then the box (`_draw_box` now takes an optional `attr`), renders input fields with `CP_STATUS`, and reverse-highlights the focused button.
 
 ### Overwrite confirmation

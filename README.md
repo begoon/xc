@@ -197,6 +197,10 @@ metadata. Transfer a TAR archive when these attributes need to travel together.
 Copying creates new files: hard-link relationships and creation/change times are
 not preserved by the copy path. Native moves preserve hard-link relationships.
 
+### Input history in dialogs
+
+Fields with a `▐↓▌` button remember what you entered before (copy and move targets, mkdir and rename names, search patterns, ...). Press `Down` to open the history list: the newest entry is put in the field, further `Down`s go to older entries and `Up` back to newer ones; `Up` from the newest entry closes the list and restores what you typed. `Enter` keeps the entry and closes the list, `Esc` closes the list. History is saved across sessions.
+
 ### Overwrite confirmation
 
 If a copy, move, or rename target already exists, a confirmation dialog appears showing the size and modification time of both the new and the existing file (directories are shown as `<DIR>`):
@@ -338,7 +342,7 @@ Press `/` to start a quick search. Type characters: the cursor jumps to the firs
 
 Press `s` to find files by name, or `S` to find files containing a text. A dialog asks for:
 
-- **File name** -- a glob pattern (e.g. `*.py`; `*` for all), matched against the file name only. `Up`/`Down` recall earlier patterns.
+- **File name** -- a glob pattern (e.g. `*.py`; `*` for all), matched against the file name only. `Down` opens the list of earlier patterns.
 - **Text** (`S` only) -- the text to look for.
 - **Case sensitive**, **Regular expression** (`S` only), **Hidden files and folders**, and, with ripgrep, **Skip .gitignore'd files** -- checkboxes (`Space` toggles, `Tab` moves); the choices are kept for the session.
 

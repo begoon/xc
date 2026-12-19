@@ -6441,11 +6441,17 @@ class App:
             return []
         return self.input_history.get(key, [])[:8]
 
-    def _dlg_history_prev(self) -> None:
-        # Up = walk toward older entries (items are newest-first).
+    def _dlg_history_open(self) -> bool:
+        return self.dlg_hist_idx >= 0
+
+    def _dlg_history_down(self) -> bool:
+        """Down on a field: the first press opens the history list on the
+        newest entry, later presses walk to older ones (items are
+        newest-first). The selected entry is shown in the field. Returns
+        False when the field has no history."""
         items = self._dlg_history_items()
         if not items:
-            return
+            return False
         fi = self.dlg_focus
         if self.dlg_hist_idx < 0:
             self.dlg_saved = list(self.dlg_fields[fi])
@@ -6454,20 +6460,26 @@ class App:
             self.dlg_hist_idx += 1
         self.dlg_fields[fi] = list(items[self.dlg_hist_idx])
         self.dlg_cursors[fi] = len(self.dlg_fields[fi])
+        return True
 
-    def _dlg_history_next(self) -> None:
-        # Down = walk toward newer entries, then back to the typed text.
-        if self.dlg_hist_idx < 0:
-            return
+    def _dlg_history_up(self) -> None:
+        """Up in the open list: toward newer entries; above the newest the
+        list closes and the typed text comes back."""
         items = self._dlg_history_items()
         fi = self.dlg_focus
-        if self.dlg_hist_idx > 0:
+        if self.dlg_hist_idx > 0 and items:
             self.dlg_hist_idx -= 1
             self.dlg_fields[fi] = list(items[self.dlg_hist_idx])
+            self.dlg_cursors[fi] = len(self.dlg_fields[fi])
         else:
-            self.dlg_hist_idx = -1
+            self._dlg_history_close(restore=True)
+
+    def _dlg_history_close(self, restore: bool) -> None:
+        if self.dlg_hist_idx >= 0 and restore:
+            fi = self.dlg_focus
             self.dlg_fields[fi] = list(self.dlg_saved)
-        self.dlg_cursors[fi] = len(self.dlg_fields[fi])
+            self.dlg_cursors[fi] = len(self.dlg_fields[fi])
+        self.dlg_hist_idx = -1
 
     def sync_choice(
         self,
@@ -9320,9 +9332,11 @@ class App:
             self.safe_addstr(by + 1, bx + 1, "▀" * len(t), attr_btn_shadow)
             bx += len(t) + 3
 
-        # History dropdown for the focused field (drawn on top, below the box).
+        # History list for the focused field, opened by Down (drawn on
+        # top, below the box).
         if (
             focused_fy >= 0
+            and self._dlg_history_open()
             and not self._dlg_on_button()
             and not self._dlg_on_check()
         ):
@@ -9706,6 +9720,15 @@ class App:
             self.close_dialog()
             return
 
+        if self._dlg_history_open():
+            # The history list has the keys: Enter keeps the entry, Esc
+            # brings the typed text back, both close only the list.
+            if key == 27:
+                self._dlg_history_close(restore=True)
+                return
+            if key in (curses.KEY_ENTER, 10, 13):
+                self._dlg_history_close(restore=False)
+                return
         if key == 27:  # ESC
             self.close_dialog()
             return
@@ -9754,17 +9777,14 @@ class App:
 
         # Focus is on a text field.
         fi = self.dlg_focus
-        is_hist = bool(self._dlg_field_hist_key())
         if key == curses.KEY_UP:
-            if is_hist:
-                self._dlg_history_prev()
+            if self._dlg_history_open():
+                self._dlg_history_up()
             elif fi > 0:
                 self.dlg_focus -= 1
             return
         if key == curses.KEY_DOWN:
-            if is_hist:
-                self._dlg_history_next()
-            elif self.dlg_focus < total - 1:
+            if not self._dlg_history_down() and self.dlg_focus < total - 1:
                 self.dlg_focus += 1
             return
 
