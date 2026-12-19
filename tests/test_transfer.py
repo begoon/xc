@@ -10,6 +10,7 @@ import base64
 import contextlib
 import hashlib
 import http.server
+import importlib.util
 import io
 import json
 import os
@@ -42,6 +43,14 @@ def cancel_after(limit):
         yield seen
     finally:
         xc._transfer_hooks.pop()
+
+
+def has_module(name: str) -> bool:
+    """True if the SDK is installed; CI runs without the cloud SDKs."""
+    try:
+        return importlib.util.find_spec(name) is not None
+    except ModuleNotFoundError:
+        return False
 
 
 class StreamTests(unittest.TestCase):
@@ -192,6 +201,7 @@ class FakeS3(http.server.BaseHTTPRequestHandler):
             pass
 
 
+@unittest.skipUnless(has_module("boto3"), "boto3 is not installed")
 class S3TransferTests(unittest.TestCase):
     """Real boto3 against a local HTTP server: a cancel must get through
     botocore (no retry, no wrapping) and no object may be stored."""
@@ -304,6 +314,9 @@ class FakeGCS(http.server.BaseHTTPRequestHandler):
         self.reply(308, headers={"Range": f"bytes=0-{len(upload[1]) - 1}"})
 
 
+@unittest.skipUnless(
+    has_module("google.cloud.storage"), "google-cloud-storage is not installed"
+)
 class GCSTransferTests(unittest.TestCase):
     """google-cloud-storage against a local server: chunked resumable
     uploads read the stream between requests, so a cancel stops them."""
@@ -384,6 +397,7 @@ class SDKLoopTests(unittest.TestCase):
         fs.dbx.files_download = lambda path: (None, FakeResponse(data))
         self.assertEqual(fs.read_file("key").read(), data)
 
+    @unittest.skipUnless(has_module("dropbox"), "dropbox is not installed")
     def test_dropbox_upload_session_cancels(self):
         fs = xc.DropboxFS()
         calls = []
