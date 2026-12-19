@@ -6,6 +6,8 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.56] - 2026-12-19
+
 ### Added
 
 - Turbo Vision layout: a menu bar (`F9`, or `Esc` + first letter) with
