@@ -22,6 +22,7 @@ import curses
 import errno
 import fnmatch
 import gzip
+import inspect
 import io
 import json
 import logging
@@ -3762,48 +3763,143 @@ def _parse_ls_line(line: str) -> VFile | None:
     )
 
 
+def ssh_helper(argv):
+    """Runs on the server of an SSH remote, not in xc: SSHFS sends this
+    function's source with ``python3 -c`` (see ``ssh_helper_command``) for
+    the file operations ``ls``/``cat`` cannot do exactly and portably.
+
+    It must stay self-contained: standard library imports inside, no
+    references to the rest of xc.py, no type annotations and no syntax
+    newer than Python 3.6 (servers can be old; a test checks this).
+
+    stat PATH            print lstat metadata as JSON
+    setmeta PATH JSON    apply mode and times, not following symlinks
+    symlink PATH TARGET  replace PATH with a symlink to TARGET
+    write PATH SIZE      store exactly SIZE bytes from stdin at PATH
+    """
+    import json
+    import os
+    import shutil
+    import signal
+    import stat
+    import sys
+    import tempfile
+
+    def do_stat(p):
+        # ls rounds times and loses special bits; lstat keeps links
+        # (also dangling ones) as links.
+        st = os.lstat(p)
+        mode = st.st_mode
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
+            raise OSError("unsupported special file")
+        print(
+            json.dumps(
+                {
+                    "mode": stat.S_IMODE(mode),
+                    "atime_ns": st.st_atime_ns,
+                    "mtime_ns": st.st_mtime_ns,
+                    "link_target": (
+                        os.readlink(p) if stat.S_ISLNK(mode) else None
+                    ),
+                }
+            )
+        )
+
+    def do_setmeta(p, payload):
+        m = json.loads(payload)
+        link = os.path.islink(p)
+        if m["mode"] is not None and (
+            not link or os.chmod in os.supports_follow_symlinks
+        ):
+            os.chmod(p, m["mode"], follow_symlinks=False)
+        if m["mtime_ns"] is not None:
+            atime = (
+                m["atime_ns"] if m["atime_ns"] is not None else m["mtime_ns"]
+            )
+            os.utime(p, ns=(atime, m["mtime_ns"]), follow_symlinks=False)
+
+    def do_symlink(p, target):
+        if os.path.lexists(p):
+            os.unlink(p)
+        os.symlink(target, p)
+
+    def do_write(p, size):
+        # A temp file next to the target receives the upload; only a
+        # complete one replaces the target (a regular file is rewritten in
+        # place, keeping its inode). A cancelled or broken transfer (EOF
+        # early, SIGHUP) leaves the target untouched.
+        signal.signal(signal.SIGHUP, lambda *a: sys.exit(1))
+        size = int(size)
+        fd, tmp = tempfile.mkstemp(
+            prefix=".xc-copy-", dir=os.path.dirname(os.path.abspath(p))
+        )
+        try:
+            with os.fdopen(fd, "wb") as out:
+                shutil.copyfileobj(sys.stdin.buffer, out)
+            got = os.path.getsize(tmp)
+            if got != size:
+                sys.exit("incomplete upload: %d of %d bytes" % (got, size))
+            if os.path.exists(p) and not os.path.islink(p):
+                with open(tmp, "rb") as src, open(p, "wb") as out:
+                    shutil.copyfileobj(src, out)
+            else:
+                os.replace(tmp, p)
+        finally:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+
+    commands = {
+        "stat": do_stat,
+        "setmeta": do_setmeta,
+        "symlink": do_symlink,
+        "write": do_write,
+    }
+    if not argv or argv[0] not in commands:
+        sys.exit("ssh_helper: unknown command %r" % (argv[:1],))
+    try:
+        commands[argv[0]](*argv[1:])
+    except (OSError, ValueError) as e:
+        sys.exit("%s: %s" % (argv[0], e))
+
+
+_ssh_helper_source = ""
+
+
+def ssh_helper_command(*args: str) -> str:
+    """Shell command running ``ssh_helper(args)`` with the server's
+    python3."""
+    global _ssh_helper_source
+    if not _ssh_helper_source:
+        _ssh_helper_source = (
+            inspect.getsource(ssh_helper)
+            + "\nimport sys\nssh_helper(sys.argv[1:])\n"
+        )
+    quoted = " ".join(shlex.quote(a) for a in args)
+    return f"python3 -c {shlex.quote(_ssh_helper_source)} {quoted}"
+
+
 class SSHFS(VFS):
     """SSH virtual filesystem using the ``ssh`` executable."""
 
     label = "SSH"
 
     def get_metadata(self, path: str) -> FileMetadata:
-        # ls output rounds timestamps and loses special permission bits.
-        # Use lstat so links are copied as links, including dangling ones.
-        script = (
-            "import json, os, stat, sys; p=sys.argv[1]; s=os.lstat(p); "
-            "assert stat.S_ISREG(s.st_mode) or stat.S_ISDIR(s.st_mode) or stat.S_ISLNK(s.st_mode), 'unsupported special file'; "
-            "print(json.dumps(dict(mode=stat.S_IMODE(s.st_mode), "
-            "atime_ns=s.st_atime_ns, mtime_ns=s.st_mtime_ns, "
-            "link_target=os.readlink(p) if stat.S_ISLNK(s.st_mode) else None)))"
-        )
         result = self._run(
-            f"python3 -c {shlex.quote(script)} {shlex.quote(path)}"
+            ssh_helper_command("stat", path), what=f"helper stat {path!r}"
         )
         return FileMetadata(**json.loads(result))
 
     def set_metadata(self, path: str, metadata: FileMetadata) -> None:
-        script = (
-            "import json, os, sys; p=sys.argv[1]; m=json.loads(sys.argv[2]); "
-            "link=os.path.islink(p)\n"
-            "if m['mode'] is not None and (not link or os.chmod in os.supports_follow_symlinks): os.chmod(p,m['mode'],follow_symlinks=False)\n"
-            "if m['mtime_ns'] is not None:\n"
-            " a=m['atime_ns'] if m['atime_ns'] is not None else m['mtime_ns']\n"
-            " os.utime(p, ns=(a,m['mtime_ns']), follow_symlinks=False)\n"
-        )
         payload = json.dumps(vars(metadata))
         self._run(
-            f"python3 -c {shlex.quote(script)} {shlex.quote(path)} {shlex.quote(payload)}"
+            ssh_helper_command("setmeta", path, payload),
+            what=f"helper setmeta {path!r} {payload}",
         )
 
     def write_symlink(self, path: str, target: str) -> None:
-        script = (
-            "import os, sys; p=sys.argv[1]; "
-            "os.unlink(p) if os.path.lexists(p) else None; "
-            "os.symlink(sys.argv[2],p)"
-        )
         self._run(
-            f"python3 -c {shlex.quote(script)} {shlex.quote(path)} {shlex.quote(target)}"
+            ssh_helper_command("symlink", path, target),
+            what=f"helper symlink {path!r} -> {target!r}",
         )
 
     def __init__(self) -> None:
@@ -3835,7 +3931,9 @@ class SSHFS(VFS):
         args.append(target)
         return args
 
-    def _run(self, cmd: str, *, timeout: int = 30) -> str:
+    def _run(self, cmd: str, *, timeout: int = 30, what: str = "") -> str:
+        """Run *cmd* on the server; *what* names it in the log (instead of
+        the command, e.g. the helper source)."""
         args = self._ssh_args() + [cmd]
         began = time.monotonic()
         r = subprocess.run(
@@ -3844,7 +3942,7 @@ class SSHFS(VFS):
         log.debug(
             "ssh %s: %s -> exit %d in %.2fs",
             self.host,
-            shorten_middle(cmd, 160),
+            what or shorten_middle(cmd, 160),
             r.returncode,
             time.monotonic() - began,
         )
@@ -3853,8 +3951,10 @@ class SSHFS(VFS):
             raise OSError(r.stderr.strip() or f"ssh command failed: {cmd}")
         return r.stdout
 
-    def _popen(self, cmd: str, **kwargs) -> subprocess.Popen:
-        log.debug("ssh %s: start %s", self.host, shorten_middle(cmd, 160))
+    def _popen(self, cmd: str, what: str = "", **kwargs) -> subprocess.Popen:
+        log.debug(
+            "ssh %s: start %s", self.host, what or shorten_middle(cmd, 160)
+        )
         return subprocess.Popen(self._ssh_args() + [cmd], **kwargs)
 
     def probe(self, header: bytes, filename: str) -> bool:
@@ -3955,33 +4055,14 @@ class SSHFS(VFS):
         buf.seek(0)
         return buf
 
-    # Receives exactly argv[2] bytes into a temp file next to the target and
-    # only then replaces it (an existing regular file is rewritten in place,
-    # keeping its inode). A cancelled or broken transfer leaves the target
-    # untouched.
-    _WRITE_SCRIPT = (
-        "import os, shutil, signal, sys, tempfile\n"
-        "signal.signal(signal.SIGHUP, lambda *a: sys.exit(1))\n"
-        "p=sys.argv[1]; size=int(sys.argv[2])\n"
-        "fd,tmp=tempfile.mkstemp(prefix='.xc-copy-',dir=os.path.dirname(os.path.abspath(p)))\n"
-        "try:\n"
-        " with os.fdopen(fd,'wb') as out: shutil.copyfileobj(sys.stdin.buffer,out)\n"
-        " got=os.path.getsize(tmp)\n"
-        " if got!=size: sys.exit('incomplete upload: %d of %d bytes' % (got,size))\n"
-        " if os.path.exists(p) and not os.path.islink(p):\n"
-        "  with open(tmp,'rb') as src, open(p,'wb') as out: shutil.copyfileobj(src,out)\n"
-        " else:\n"
-        "  os.replace(tmp,p)\n"
-        "finally:\n"
-        " if os.path.lexists(tmp): os.unlink(tmp)\n"
-    )
-
     def write_file(self, path: str, data: io.IOBase) -> None:
+        """Stream the upload into ``ssh_helper write``, which replaces the
+        target only when all bytes arrived."""
         src = upload_source(data)
         size = stream_size(src)
         proc = self._popen(
-            f"python3 -c {shlex.quote(self._WRITE_SCRIPT)} "
-            f"{shlex.quote(path)} {size}",
+            ssh_helper_command("write", path, str(size)),
+            what=f"helper write {path!r} {size} bytes",
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,

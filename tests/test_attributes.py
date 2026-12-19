@@ -496,7 +496,7 @@ class AttributeTests(unittest.TestCase):
         src = self.file("file with ' quotes", 0o751)
         fs = xc.SSHFS()
 
-        def run(command):
+        def run(command, what=""):
             return subprocess.run(
                 ["/bin/sh", "-c", command],
                 check=True,
@@ -519,10 +519,10 @@ class AttributeTests(unittest.TestCase):
         """SSHFS whose remote commands run locally with cwd=home."""
         fs = xc.SSHFS()
 
-        fs._popen = lambda command, **kwargs: subprocess.Popen(
+        fs._popen = lambda command, what="", **kwargs: subprocess.Popen(
             ["/bin/sh", "-c", command], cwd=home, **kwargs
         )
-        fs._run = lambda command, timeout=30: subprocess.run(
+        fs._run = lambda command, timeout=30, what="": subprocess.run(
             ["/bin/sh", "-c", command],
             check=True,
             capture_output=True,
@@ -699,7 +699,7 @@ class AttributeTests(unittest.TestCase):
         dst.symlink_to(victim)
         fs = xc.SSHFS()
 
-        fs._popen = lambda command, **kwargs: subprocess.Popen(
+        fs._popen = lambda command, what="", **kwargs: subprocess.Popen(
             ["/bin/sh", "-c", command], **kwargs
         )
         fs.write_file(str(dst), io.BytesIO(b"new"))

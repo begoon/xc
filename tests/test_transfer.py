@@ -6,11 +6,13 @@ that cancels after a number of bytes and check that each backend stops
 the transfer and leaves the destination untouched.
 """
 
+import ast
 import base64
 import contextlib
 import hashlib
 import http.server
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -101,7 +103,7 @@ class SSHTransferTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.fs = xc.SSHFS()
-        self.fs._popen = lambda command, **kw: subprocess.Popen(
+        self.fs._popen = lambda command, what="", **kw: subprocess.Popen(
             ["/bin/sh", "-c", command], **kw
         )
 
@@ -148,6 +150,57 @@ class SSHTransferTests(unittest.TestCase):
             )
         with self.assertRaises(OSError):
             self.fs.read_file(str(self.root / "missing"))
+
+
+class SSHHelperTests(unittest.TestCase):
+    """ssh_helper runs on servers: old Pythons, nothing from xc.py."""
+
+    def run_helper(self, *args, data=b""):
+        # Like the server: the generated command in a plain shell, with an
+        # isolated python3 (-I via PYTHONSAFEPATH is not needed: the
+        # source is self-contained).
+        cmd = xc.ssh_helper_command(*args)
+        return subprocess.run(
+            ["/bin/sh", "-c", cmd], input=data, capture_output=True
+        )
+
+    def test_source_parses_as_python_3_6(self):
+        src = inspect.getsource(xc.ssh_helper)
+        ast.parse(src, feature_version=(3, 6))
+
+    def test_uses_nothing_from_xc(self):
+        refs = inspect.getclosurevars(xc.ssh_helper)
+        self.assertEqual(refs.globals, {})
+        self.assertEqual(refs.nonlocals, {})
+
+    def test_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "f.txt")
+            r = self.run_helper("write", target, "5", data=b"hello")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            meta = {"mode": 0o600, "atime_ns": 10**18, "mtime_ns": 10**18}
+            meta["link_target"] = None
+            r = self.run_helper("setmeta", target, json.dumps(meta))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            r = self.run_helper("stat", target)
+            got = json.loads(r.stdout)
+            self.assertEqual((got["mode"], got["mtime_ns"]), (0o600, 10**18))
+            link = os.path.join(tmp, "l")
+            r = self.run_helper("symlink", link, "f.txt")
+            self.assertEqual(os.readlink(link), "f.txt")
+            r = self.run_helper("write", target, "9", data=b"short")
+            self.assertIn(b"incomplete upload: 5 of 9", r.stderr)
+            with open(target, "rb") as f:
+                self.assertEqual(f.read(), b"hello")
+            self.assertEqual(sorted(os.listdir(tmp)), ["f.txt", "l"])
+
+    def test_errors_are_one_line(self):
+        r = self.run_helper("stat", "/nonexistent/x")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(r.stderr.decode().startswith("stat: "), r.stderr)
+        self.assertNotIn(b"Traceback", r.stderr)
+        r = self.run_helper("nope")
+        self.assertIn(b"unknown command", r.stderr)
 
 
 class FakeS3(http.server.BaseHTTPRequestHandler):

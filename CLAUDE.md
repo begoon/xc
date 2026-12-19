@@ -46,6 +46,12 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 - Shortcuts resolve to `shortcutDetails.targetId`/`targetMimeType` in `_to_item`, so folder shortcuts are enterable
 - All API calls use `supportsAllDrives=True` and `includeItemsFromAllDrives=True` for shared/team drives
 
+### SSHFS server helper
+
+- `SSHFS` lists with `ls -la` and reads with `cat` (no python needed); metadata, symlinks and uploads run `ssh_helper(argv)` on the server: `ssh_helper_command(*args)` sends `inspect.getsource(ssh_helper)` via `python3 -c` with the arguments `shlex.quote`d. Subcommands `stat`, `setmeta`, `symlink`, `write`; errors exit with one line (`<cmd>: <error>`), no traceback
+- `ssh_helper` is a normal, black-formatted function but must stay self-contained: stdlib imports inside it, no globals from xc.py, no annotations, Python 3.6 syntax. `SSHHelperTests` (tests/test_transfer.py) checks the 3.6 grammar, `inspect.getclosurevars` (no globals), and runs every subcommand through `/bin/sh`
+- `SSHFS._run`/`_popen` take `what=` to name the command in the log instead of the helper source
+
 ### SFTPFS
 
 - SFTP VFS via paramiko for SFTP-only accounts (`SSHFS` runs `ls`/`cat`/`python3` and needs a shell), config extension `.sftp`, label `SFTP`
@@ -230,7 +236,7 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 
 - `OpCancelled(BaseException)` so SDK `except Exception`/retry code lets it through. `App.transfer(verb, name, size)` pushes a hook on `_transfer_hooks`; backends call `transfer_tick(pos)` which redraws the progress box (10 Hz) and raises `OpCancelled` on ESC/Ctrl-C (`poll_cancel`)
 - `ProgressReader` (wraps a source, ticks on read, seekable), `ProgressWriter` (`BytesIO` that ticks on write), `upload_source(data)`, `stream_size(data)`, `TRANSFER_CHUNK`
-- Backends stream: S3 `put_object(Body=upload_source())`, GCS `chunk_size` 8 MB resumable / `download_to_file(ProgressWriter)`, OCI `raw.stream` + `content_length`, GDrive `MediaIoBase*` chunks, Dropbox `iter_content` + 8 MB sessions, SSH `_popen` streaming (`cat` / `_WRITE_SCRIPT`, which writes a temp file and replaces only after exactly N bytes; on cancel stdin is closed before kill)
+- Backends stream: S3 `put_object(Body=upload_source())`, GCS `chunk_size` 8 MB resumable / `download_to_file(ProgressWriter)`, OCI `raw.stream` + `content_length`, GDrive `MediaIoBase*` chunks, Dropbox `iter_content` + 8 MB sessions, SSH `_popen` streaming (`cat` / `ssh_helper write`, which writes a temp file and replaces only after exactly N bytes; on cancel stdin is closed before kill)
 - `_copy_file` wraps read/write in `self.transfer(...)`; `Panel.enter_archive_copy` and `_action_run_remote` use `Panel.transfer`/`end_transfer`. `progress()` shows the box for deletes; `finish_op()` calls `end_progress()`
 - Tests: `tests/test_transfer.py` (fake S3/GCS HTTP servers with real SDKs, SSH via local shell, Dropbox/OCI fakes)
 

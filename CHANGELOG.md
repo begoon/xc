@@ -22,6 +22,9 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- SSH remotes run one Python helper on the server for metadata, symlinks
+  and uploads instead of inline snippets; its errors are reported as one
+  line instead of a Python traceback.
 - Messages are shown in a modal box with an `OK` button instead of the
   bottom line: errors in a red box, information in the regular gray one.
   Messages that arrive together (for example the errors of a group copy)
