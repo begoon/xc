@@ -6,6 +6,8 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.58] - 2026-12-19
+
 ### Changed
 
 - The input history list in dialogs no longer pops up by itself: `Down`
