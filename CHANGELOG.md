@@ -6,6 +6,15 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.60] - 2026-12-20
+
+Re-release of 0.2.59, which did not reach PyPI because a test of the SSH
+helper failed on Python 3.11.
+
+### Fixed
+
+- The SSH helper self-containment test works on Python 3.11.
+
 ## [0.2.59] - 2026-12-20
 
 ### Added
