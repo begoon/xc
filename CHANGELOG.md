@@ -6,6 +6,8 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.59] - 2026-12-20
+
 ### Added
 
 - `P` changes permissions (chmod) straight from the panels.
