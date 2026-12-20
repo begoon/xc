@@ -6,6 +6,8 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.61] - 2026-12-20
+
 ### Added
 
 - `F` clears the panel filter (also Search -> clear filter).
