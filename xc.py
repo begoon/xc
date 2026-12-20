@@ -9007,10 +9007,6 @@ class App:
             bottom, x, fr["bl"] + fr["h"] * inner_w + fr["br"], attr_border
         )
 
-        if not active:  # a double top border has no junctions (mc)
-            for c in cols:
-                self.safe_addstr(top, x + 1 + c, fr["ct"], attr_border)
-
         # Title: the path on the left as in mc, then an active filter as
         # white on red "[*.py]" so it is hard to miss. The path is cut
         # first when the title does not fit.

@@ -6,6 +6,10 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The inactive panel's top border no longer has `┬` junctions where the column lines meet it, same as the active panel (mc style).
+
 ## [0.2.61] - 2026-12-20
 
 ### Added
