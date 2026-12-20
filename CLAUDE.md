@@ -212,6 +212,8 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 
 ### Keys, actions and xc.conf
 
+- Clipboard: `Y` = `copy-path` (full paths), `y` = `copy-name` (names); both use `_clip_names()` (tagged, else the cursor file, never `..`) and `_copy_items()` (`copy_to_clipboard`, several items space-separated, `quote_if_needed` (double quotes when a name has a space); the info box lists them quoted one per line)
+
 - `get_wch()` keys go through `to_key()`: characters become `CharKey` (an `int` subclass), function keys stay plain `int`; `is_text(key)` tells them apart (KEY_DC = 330 = 'Ŋ'). Compare text with `ord(...)` only after `is_text`
 - `define_actions()` builds `self.actions` (name -> `Binding(name, label, section, func, keys, short)`). Default keys, the help screen (`help_lines`), the F-key bar (`key_bar_items`, `short` = bar label) and menu hints (`keys_for`) all come from it. Legacy `self.keymaps` is checked before `self.keytab`
 - `parse_key_name()` parses `x`, `F1`..`F24`, `Shift-F1`..`F12` (-> F13+), `Ctrl-A`..`Z`, named keys. `run_target()` runs an action name or `menu:`/`cmd:`/`pager:`/`bg:` target
@@ -225,17 +227,18 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 - `disable_terminal_rep()` (start of `main`): ncurses < 6.1 (python-build-standalone ships 6.0) emits the terminfo `rep` capability for runs of non-ASCII chars with the code point cut to a byte (`═`→`P`, `─`→NUL). It NULLs `rep` in `cur_term`'s string table via ctypes (pointer from C `tigetstr`). Reproduce with a terminfo entry that has `rep` (pyte with plain macOS `xterm-256color` hides it)
 - `render_file` shows directories as `/name` (`/..`), mc style. Menus (`draw_menu_box`) use double frames with `╟─╢` separators. Dialog messages quote file names on their own line via `quote_name()` (delete: `Delete file` / `"name"?`, centered); `flush_messages` wraps with `break_on_hyphens=False` so paths only break at the width; the copy-path message is `copied (<how>):` plus one quoted path per line
 - `_draw_shadow` uses `chgat` (text shows through dimmed); `_draw_box(..., double=True)`; `draw_dialog` centers buttons (width 10, ▄/▀ shadows), `[■]` close box, `▐↓▌` history button, `[X]` checkboxes
-- Extra color pairs `CP_HOTKEY`..`CP_KEYLABEL` are defined in both themes
+- Extra color pairs `CP_HOTKEY`..`CP_KEYLABEL`, `CP_HISTSIDE*` and `CP_HELPKEY` (help key names, yellow) are defined in both themes
 
 ### Panel sort, filter, history
 
-- `Panel.sort_mode`/`sort_reverse` (`SORT_MODES`), `show_hidden`, `filter` (fnmatch glob, dirs kept) applied by `arrange()`; `sort_panel_files()` keeps dirs first. `reload()` keeps cursor name, tags and dir sizes
+- `Panel.sort_mode`/`sort_reverse` (`SORT_MODES`), `show_hidden`, `filter` (fnmatch glob, dirs kept; `f` sets, `F` = `clear-filter`; drawn after the path in the top border as white on red `[glob]` via `CP_DLG_RED`, the path is cut first) applied by `arrange()`; `sort_panel_files()` keeps dirs first. `reload()` keeps cursor name, tags and dir sizes
 - `Panel.chdir(path, select)` unwinds the VFS stack; `_note_chdir` -> `on_chdir` -> `App.note_dir` feeds `dir_history` (`H`) and `prev_dir` (`-`). `AppState` saves `sort`, `show_hidden`, `dir_history`
 
 ### Command line
 
 - `expand_macro(cmd, local_path=None)` is the single macro expander (`%%` = `%`). `action_run(cmd, fire_and_forget, background)` runs in `shell_cwd()` (the panel's local dir); a trailing `&` (not `&&`) or `%&` -> `run_background()`; `pause_after_run(rc)` follows conf `pause`; `reload_after_command()` reloads the active panel and a plain local other panel
-- `Ctrl-R` (`handle_cmd_search_key`), `Ctrl-P`/`Ctrl-N` (`cmd_history_step`), `Tab` (`complete_cmd`, popup via `draw_completions`)
+- `Ctrl-R` (`handle_cmd_search_key`), `Ctrl-P`/`Ctrl-N` (`cmd_history_step`), `Tab` (`complete_cmd`)
+- Completion popup: `completion_candidates()` -> (dir, typed prefix, sorted `(name, is_dir)`); one match is inserted, several insert the common prefix and fill `cmd_completions` (`comp_cursor`, `comp_offset`, `comp_typed`). `draw_completions` draws a framed scrollable list above the word (`cmd_cursor_x` from `draw_cmd_line`). `handle_cmd_key` routes to `handle_completion_key` first (Up/Down/PgUp/PgDn/Home/End/Tab/Shift-Tab, Enter inserts the rest + `/` or space, Esc closes); Backspace/printable keys go to the line (`handle_cmd_key_line`) and `refresh_completions()` narrows or closes the popup
 
 ### Transfers and cancel
 
@@ -248,7 +251,7 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 ### Search
 
 - `start_grep` opens a dialog with checkboxes (`open_dialog(..., checks=[...])`, values passed as `"x"`/`""`); options kept in `grep_opts`. `exec_grep` uses `_grep_rg` when `rg` is on PATH, else `_grep_python`; `search_ticker` handles progress/ESC
-- Quick search (`handle_search_key`): prefix first, then substring; `Ctrl-S`/`Down` next, `Ctrl-R`/`Up` previous; other keys exit and are processed
+- Quick search (`handle_search_key`): prefix first, then substring; `Ctrl-S`/`Down` next, `Ctrl-R`/`Up` previous; other keys exit and are processed. The prompt is drawn by `draw_quick_search` on the active panel's info line (instead of `draw_file_info`), not on the command line
 
 ## Development
 

@@ -5590,6 +5590,7 @@ CP_KEYNUM = 34  # function key names in the key bar
 CP_KEYLABEL = 35  # function key labels in the key bar
 CP_HISTSIDE = 36  # half blocks around a dialog history button
 CP_HISTSIDE_RED = 37  # the same on a red dialog
+CP_HELPKEY = 38  # key names in the help window
 
 EXT_COLORS: dict[str, int] = {
     ".jpg": CP_EXT_IMAGE,
@@ -5721,6 +5722,7 @@ def init_colors(theme: str = "classic") -> None:
             CP_SCROLL: (k.COLOR_CYAN, blue),
             CP_KEYNUM: (k.COLOR_RED, gray),
             CP_KEYLABEL: (k.COLOR_BLACK, gray),
+            CP_HELPKEY: (yellow, gray),
             CP_HISTSIDE: (k.COLOR_GREEN, gray),
             CP_HISTSIDE_RED: (k.COLOR_GREEN, k.COLOR_RED),
         }
@@ -5764,6 +5766,7 @@ def init_colors(theme: str = "classic") -> None:
             CP_SCROLL: (k.COLOR_CYAN, blue),
             CP_KEYNUM: (k.COLOR_WHITE, k.COLOR_BLACK),
             CP_KEYLABEL: (k.COLOR_BLACK, k.COLOR_CYAN),
+            CP_HELPKEY: (k.COLOR_YELLOW, k.COLOR_BLACK),
             CP_HISTSIDE: (k.COLOR_BLACK, k.COLOR_BLACK),
             CP_HISTSIDE_RED: (k.COLOR_BLACK, k.COLOR_RED),
         }
@@ -5853,7 +5856,13 @@ class App:
         self.cmd_search_idx = -1
         self.cmd_search_failed = False
         self.cmd_walk_idx = -1  # Ctrl-P/Ctrl-N position in cmd_history
-        self.cmd_completions: list[str] = []  # Tab candidates shown
+        # Tab completion popup: (name, is_dir) candidates, the part of the
+        # name already on the line, and the directory they were listed in.
+        self.cmd_completions: list[tuple[str, bool]] = []
+        self.comp_cursor = 0
+        self.comp_offset = 0
+        self.comp_typed = ""
+        self.cmd_cursor_x = 0  # screen column of the command line cursor
         self.keymaps: dict[str, Callable[[], None]] = {}
         self.err_msg = ""
         self.op_cancelled = False  # set when ESC interrupts a group op
@@ -6062,7 +6071,13 @@ class App:
                 lambda: self.open_menu("dir-history"),
                 ("H",),
             ),
-            B("chdir", "go to directory...", nav, self.action_chdir),
+            B(
+                "chdir",
+                "go to directory...",
+                nav,
+                self.action_chdir,
+                ("g",),
+            ),
             B(
                 "sync-panels",
                 "other panel to this directory",
@@ -6137,6 +6152,13 @@ class App:
                 ("Y",),
             ),
             B(
+                "copy-name",
+                "copy file name to clipboard",
+                files,
+                self.action_copy_name,
+                ("y",),
+            ),
+            B(
                 "menu-bar",
                 "menu bar",
                 "Menus",
@@ -6194,6 +6216,13 @@ class App:
                 "Search",
                 self.action_filter,
                 ("f",),
+            ),
+            B(
+                "clear-filter",
+                "clear the panel filter",
+                "Search",
+                self.action_clear_filter,
+                ("F",),
             ),
             B(
                 "find-files",
@@ -6557,6 +6586,7 @@ class App:
                 I("d", "delete"),
                 sep(),
                 I("y", "copy-path"),
+                I("n", "copy-name"),
                 I("u", "user-menu", "User menu"),
                 sep(),
                 I("q", "quit"),
@@ -6593,6 +6623,7 @@ class App:
             [
                 I("/", "quick-search"),
                 I("f", "filter"),
+                I("c", "clear-filter"),
                 I("s", "find-files"),
                 I("g", "grep"),
             ],
@@ -6818,23 +6849,38 @@ class App:
         self.run_shell_cmd(cmd, True)
         self.refresh_config(force=True)
 
-    def action_copy_path(self) -> None:
+    def _clip_names(self) -> list[str]:
+        """The tagged names of the active panel, or the one under the
+        cursor (never ..)."""
         p = self.panels[self.active]
         names = [f.name for f in p.files if p.tagged.get(f.name)]
         if not names:
             f = p.selected_file()
             names = [f.name] if f and f.name != ".." else []
-        if not names:
-            return
-        paths = [p.disk_path(n) or p.vfs_path(n) for n in names]
+        return names
+
+    def _copy_items(self, items: list[str]) -> None:
+        """Put one item, or several shell-quoted and space-separated, on
+        the clipboard and show them, quoted, one per line."""
         text = (
-            " ".join(quote_if_needed(x) for x in paths)
-            if len(paths) > 1
-            else paths[0]
+            " ".join(quote_if_needed(x) for x in items)
+            if len(items) > 1
+            else items[0]
         )
         how = copy_to_clipboard(text)
-        quoted = "\n".join(f'"{x}"' for x in paths)
+        quoted = "\n".join(f'"{x}"' for x in items)
         self.show_info(f"copied ({how}):\n{quoted}")
+
+    def action_copy_path(self) -> None:
+        p = self.panels[self.active]
+        names = self._clip_names()
+        if names:
+            self._copy_items([p.disk_path(n) or p.vfs_path(n) for n in names])
+
+    def action_copy_name(self) -> None:
+        names = self._clip_names()
+        if names:
+            self._copy_items(names)
 
     def action_toggle_hidden(self) -> None:
         self.show_hidden = not self.show_hidden
@@ -6863,6 +6909,13 @@ class App:
             p.reload()
 
         self.show_prompt("Filter (glob, empty shows all): ", p.filter, apply)
+
+    def action_clear_filter(self) -> None:
+        p = self.panels[self.active]
+        if p.filter:
+            log.info("filter cleared (was %r)", p.filter)
+            p.filter = ""
+            p.reload()
 
     def note_dir(self, path: str) -> None:
         hist = [d for d in self.dir_history if d != path]
@@ -8758,7 +8811,7 @@ class App:
 
         if self.cmd_hist_mode:
             self.draw_cmd_history(w, h)
-        if self.cmd_completions:
+        if self.cmd_completions and self.cmd_mode:
             self.draw_completions(w, h)
         if self.proc_mode:
             self.draw_proc_modal()
@@ -8958,15 +9011,26 @@ class App:
             for c in cols:
                 self.safe_addstr(top, x + 1 + c, fr["ct"], attr_border)
 
-        # Title: the path (and filter), on the left as in mc.
-        title = shorten_home(p.display_path())
-        if p.filter:
-            title += f" [{p.filter}]"
-        title = " " + title + " "
-        if text_width(title) > inner_w - 2:
-            title = " …" + take_width_end(title, max(inner_w - 4, 1))
+        # Title: the path on the left as in mc, then an active filter as
+        # white on red "[*.py]" so it is hard to miss. The path is cut
+        # first when the title does not fit.
+        attr_title = attr_cursor if active else attr_border
+        room = max(inner_w - 2, 1)
+        flt = f"[{p.filter}]" if p.filter else ""
+        if flt and text_width(flt) + 1 > room // 2:
+            flt = take_width(flt, max(room // 2 - 2, 1)) + "…"
+        title = " " + shorten_home(p.display_path()) + " "
+        path_room = room - (text_width(flt) + 1 if flt else 0)
+        if text_width(title) > path_room:
+            title = " …" + take_width_end(title, max(path_room - 2, 1))
         tx = x + 2
-        self.safe_addstr(top, tx, title, attr_cursor if active else attr_border)
+        self.safe_addstr(top, tx, title, attr_title)
+        if flt:
+            fx = tx + text_width(title)
+            self.safe_addstr(
+                top, fx, flt, curses.color_pair(CP_DLG_RED) | curses.A_BOLD
+            )
+            self.safe_addstr(top, fx + text_width(flt), " ", attr_title)
 
         # Column header
         hy = y + 1
@@ -9064,7 +9128,10 @@ class App:
                 self.safe_addstr(first + 1 + pos, sx, "■", attr_sb)
 
         # Mini status: the file under this panel's cursor
-        self.draw_file_info(p, x + 1, sep_y + 1, inner_w, attr_def)
+        if self.search_mode and active:
+            self.draw_quick_search(x + 1, sep_y + 1, inner_w)
+        else:
+            self.draw_file_info(p, x + 1, sep_y + 1, inner_w, attr_def)
 
         # Bottom frame: position, then tagged size or free space
         counter = f" {p.cursor}/{max(len(p.files) - 1, 0)} "
@@ -9128,32 +9195,36 @@ class App:
             text = prefix + shorten_name(f.name, max(w - len(prefix), 1))
         self.draw_string(x, y, text, w, attr)
 
+    def draw_quick_search(self, x: int, y: int, w: int) -> None:
+        """Quick search prompt on the active panel's info line (where the
+        file under the cursor is shown otherwise)."""
+        q = "".join(self.search_query)
+        matches = self.search_matches()
+        p = self.panels[self.active]
+        info = ""
+        if q:
+            if matches:
+                pos = matches.index(p.cursor) + 1 if p.cursor in matches else 0
+                info = f"  {pos}/{len(matches)}" + (
+                    "  ↓ next  ↑ previous" if len(matches) > 1 else ""
+                )
+            else:
+                info = "  no match"
+        attr = curses.color_pair(CP_DEF)
+        label = "Search: "
+        self.draw_string(x, y, "", w, attr)
+        self.safe_addstr(
+            y, x, label, curses.color_pair(CP_HEADER) | curses.A_BOLD
+        )
+        qx = x + len(label)
+        self.draw_string(qx, y, q, max(w - len(label), 0), attr | curses.A_BOLD)
+        ix = qx + text_width(q)
+        if info and ix < x + w:
+            self.draw_string(ix, y, info, x + w - ix, attr)
+        self.cursor_pos = (y, min(ix, x + w - 1))
+
     def draw_cmd_line(self, x: int, y: int, w: int) -> None:
         attr = curses.color_pair(CP_CMDLINE)
-        if self.search_mode:
-            q = "".join(self.search_query)
-            matches = self.search_matches()
-            p = self.panels[self.active]
-            info = ""
-            if q:
-                if matches:
-                    pos = (
-                        matches.index(p.cursor) + 1
-                        if p.cursor in matches
-                        else 0
-                    )
-                    info = f"   {pos}/{len(matches)}" + (
-                        "  Ctrl-S/↓ next, Ctrl-R/↑ previous"
-                        if len(matches) > 1
-                        else ""
-                    )
-                else:
-                    info = "   no match"
-            prompt = "Quick search: "
-            self.draw_string(x, y, prompt + q + info, w, attr)
-            self.cursor_pos = (y, x + len(prompt) + text_width(q))
-            return
-
         if self.cmd_mode == 0:
             if self.hint:
                 self.draw_string(
@@ -9184,26 +9255,59 @@ class App:
         visible = "".join(self.cmd_line[view_offset : view_offset + edit_w])
         self.draw_string(x + pw, y, visible, edit_w, attr)
         self.cursor_pos = (y, x + pw + self.cmd_cursor - view_offset)
+        self.cmd_cursor_x = x + pw + self.cmd_cursor - view_offset
 
     def draw_completions(self, screen_w: int, screen_h: int) -> None:
-        """Tab completion candidates above the command line."""
+        """Tab completion popup above the command line: a scrollable list,
+        Enter inserts the selected name, Esc returns to the line."""
         names = self.cmd_completions
-        colw = min(max(text_width(n) for n in names) + 2, screen_w)
-        ncols = max(screen_w // colw, 1)
-        rows = [names[i : i + ncols] for i in range(0, len(names), ncols)]
-        more = 0
-        if len(rows) > 8:
-            more = len(names) - 7 * ncols
-            rows = rows[:7]
-        lines = [
-            "".join(n + " " * (colw - text_width(n)) for n in r) for r in rows
-        ]
-        if more:
-            lines.append(f"... {more} more")
+        total = len(names)
+        cmd_y = screen_h - 2
+        visible = max(min(total, cmd_y - 3), 1)  # under the menu bar
+        self.comp_cursor = max(0, min(self.comp_cursor, total - 1))
+        if self.comp_cursor < self.comp_offset:
+            self.comp_offset = self.comp_cursor
+        if self.comp_cursor >= self.comp_offset + visible:
+            self.comp_offset = self.comp_cursor - visible + 1
+        labels = [n + ("/" if d else "") for n, d in names]
+        title = f" {total} matches "
+        box_w = max(max(text_width(l) for l in labels) + 4, len(title) + 6)
+        box_w = max(min(box_w, screen_w - 2), 10)
+        box_h = visible + 2
+        # Start under the word being completed, like a drop-up menu.
+        word_x = self.cmd_cursor_x - text_width(self.comp_typed)
+        x0 = max(0, min(word_x - 2, screen_w - box_w - 2))
+        y0 = cmd_y - box_h
+        self._draw_box(x0, y0, box_w, box_h, title)
+        self._draw_shadow(x0, y0, box_w, box_h)
         attr = curses.color_pair(CP_MENU)
-        y0 = screen_h - 2 - len(lines)
-        for i, line in enumerate(lines):
-            self.draw_string(0, y0 + i, " " + line, screen_w, attr)
+        attr_sel = curses.color_pair(CP_MENUSEL)
+        attr_dir = attr | curses.A_BOLD
+        for i in range(visible):
+            idx = self.comp_offset + i
+            if idx >= total:
+                break
+            style = (
+                attr_sel
+                if idx == self.comp_cursor
+                else attr_dir if names[idx][1] else attr
+            )
+            self.draw_string(
+                x0 + 1, y0 + 1 + i, " " + labels[idx], box_w - 2, style
+            )
+        if total > visible and visible >= 3:  # scroll bar on the frame
+            attr_sb = curses.color_pair(CP_FRAME)
+            sx = x0 + box_w - 1
+            self.safe_addstr(y0 + 1, sx, "▲", attr_sb)
+            self.safe_addstr(y0 + visible, sx, "▼", attr_sb)
+            track = visible - 2
+            for i in range(track):
+                self.safe_addstr(y0 + 2 + i, sx, "░", attr_sb)
+            if track > 0:
+                pos = round((track - 1) * self.comp_cursor / max(total - 1, 1))
+                self.safe_addstr(y0 + 2 + pos, sx, "■", attr_sb)
+        counter = f" {self.comp_cursor + 1}/{total} "
+        self.safe_addstr(y0 + box_h - 1, x0 + 2, counter, attr)
 
     def menu_geometry(
         self, menu: Menu, anchor: tuple[int, int] | None
@@ -9343,7 +9447,7 @@ class App:
                     (", ".join(keys), b.label)
                 )
         sections["Command line keys"] = [
-            ("Tab", "complete path / insert name"),
+            ("Tab", "complete path (popup: Enter inserts, Esc back)"),
             ("Ctrl-R", "search history"),
             ("Ctrl-P, Ctrl-N", "previous / next command"),
             ("Esc Enter", "insert tagged / current name"),
@@ -9411,6 +9515,7 @@ class App:
         self._draw_shadow(x0, y0, box_w, box_h)
         attr = curses.color_pair(CP_MENU)
         attr_title = curses.color_pair(CP_HOTKEY) | curses.A_BOLD
+        attr_key = curses.color_pair(CP_HELPKEY) | curses.A_BOLD
         for ci, col in enumerate(cols):
             cx = x0 + 2 + ci * col_w
             for ri in range(view):
@@ -9420,6 +9525,12 @@ class App:
                 line = col[li]
                 a = attr_title if line and not line.startswith(" ") else attr
                 self.draw_string(cx, y0 + 1 + ri, line, col_w - 1, a)
+                if line.startswith("  "):
+                    # "  <key>  <label>": key names have no double space
+                    key = line[2:].split("  ", 1)[0]
+                    kw = min(text_width(key), col_w - 3)
+                    if kw > 0:
+                        self.draw_string(cx + 2, y0 + 1 + ri, key, kw, attr_key)
         if rows > view:
             hint = (
                 f" ↑↓ {self.help_offset + 1}-{self.help_offset + view}"
@@ -10863,10 +10974,11 @@ class App:
                 return
         self.cmd_search_failed = True
 
-    def complete_cmd(self) -> None:
-        """Tab: complete the path (or, for the first word, the command)
-        before the cursor; with nothing typed, insert the file name."""
-        p = self.panels[self.active]
+    def completion_candidates(
+        self,
+    ) -> tuple[str, str, list[tuple[str, bool]]] | None:
+        """(search dir, typed name prefix, sorted (name, is_dir) matches)
+        for the word before the cursor, or None when there is no word."""
         line = "".join(self.cmd_line[: self.cmd_cursor])
         i = len(line)
         while i > 0 and not (
@@ -10874,24 +10986,20 @@ class App:
         ):
             i -= 1
         word = line[i:]
-        self.cmd_completions = []
         if not word:
-            f = p.selected_file()
-            if f and f.name != "..":
-                self.cmd_insert_string(quote_if_needed(f.name))
-            return
+            return None
         raw = re.sub(r"\\(.)", r"\1", word)
         first_word = not line[:i].strip()
         expanded = expand_home(raw)
         dir_part, prefix = os.path.split(expanded)
         search_dir = os.path.join(self.shell_cwd(), dir_part)
-        cands: set[str] = set()
+        cands: dict[str, bool] = {}
         try:
             for name in os.listdir(search_dir):
                 if name.startswith(prefix) and (
                     prefix.startswith(".") or not name.startswith(".")
                 ):
-                    cands.add(name)
+                    cands[name] = os.path.isdir(os.path.join(search_dir, name))
         except OSError:
             pass
         if first_word and "/" not in raw:
@@ -10899,26 +11007,102 @@ class App:
                 try:
                     for name in os.listdir(d or "."):
                         if name.startswith(prefix):
-                            cands.add(name)
+                            cands.setdefault(name, False)
                 except OSError:
                     continue
-        if not cands:
+        return search_dir, prefix, sorted(cands.items())
+
+    def complete_cmd(self) -> None:
+        """Tab: complete the path (or, for the first word, the command)
+        before the cursor; with nothing typed, insert the file name. More
+        than one match opens the completion popup."""
+        p = self.panels[self.active]
+        self.cmd_completions = []
+        found = self.completion_candidates()
+        if found is None:
+            f = p.selected_file()
+            if f and f.name != "..":
+                self.cmd_insert_string(quote_if_needed(f.name))
             return
-        names = sorted(cands)
+        _, prefix, names = found
+        if not names:
+            return
         if len(names) == 1:
-            name = names[0]
-            full = os.path.join(search_dir, name)
-            suffix = "/" if os.path.isdir(full) else " "
+            name, is_dir = names[0]
+            add = name[len(prefix) :]
+            self.cmd_insert_string(shell_escape(add) + ("/" if is_dir else " "))
+            return
+        common = os.path.commonprefix([n for n, _ in names])
+        self.cmd_insert_string(shell_escape(common[len(prefix) :]))
+        self.cmd_completions = names
+        self.comp_typed = common
+        self.comp_cursor = 0
+        self.comp_offset = 0
+        log.debug("completion popup: %d matches for %r", len(names), common)
+
+    def refresh_completions(self) -> None:
+        """Narrow the open popup after the line changed; close it when the
+        word is gone or nothing matches."""
+        found = self.completion_candidates()
+        if not found or not found[2]:
+            self.cmd_completions = []
+            return
+        _, prefix, names = found
+        self.cmd_completions = names
+        self.comp_typed = prefix
+        self.comp_cursor = 0
+        self.comp_offset = 0
+
+    def handle_completion_key(self, key: int) -> bool:
+        """Keys of the completion popup. False: the key goes on to the
+        command line (which then narrows the popup)."""
+        n = len(self.cmd_completions)
+        page = 10
+        if key == 27:  # Esc: back to the command line
+            self.cmd_completions = []
+        elif key in (curses.KEY_UP, 16):
+            self.comp_cursor = (self.comp_cursor - 1) % n
+        elif key in (curses.KEY_DOWN, 14, 9):  # Tab cycles too
+            self.comp_cursor = (self.comp_cursor + 1) % n
+        elif key == curses.KEY_BTAB:
+            self.comp_cursor = (self.comp_cursor - 1) % n
+        elif key == curses.KEY_PPAGE:
+            self.comp_cursor = max(0, self.comp_cursor - page)
+        elif key == curses.KEY_NPAGE:
+            self.comp_cursor = min(n - 1, self.comp_cursor + page)
+        elif key == curses.KEY_HOME:
+            self.comp_cursor = 0
+        elif key == curses.KEY_END:
+            self.comp_cursor = n - 1
+        elif key in (curses.KEY_ENTER, 10, 13):
+            name, is_dir = self.cmd_completions[self.comp_cursor]
+            self.cmd_completions = []
+            if name.startswith(self.comp_typed):
+                add = name[len(self.comp_typed) :]
+                self.cmd_insert_string(
+                    shell_escape(add) + ("/" if is_dir else " ")
+                )
         else:
-            name = os.path.commonprefix(names)
-            suffix = ""
-            self.cmd_completions = names
-        add = name[len(prefix) :]
-        self.cmd_insert_string(shell_escape(add) + suffix)
+            return False
+        return True
 
     def handle_cmd_key(self, key: int) -> None:
         p = self.panels[self.active]
-        self.cmd_completions = []
+        if self.cmd_completions:
+            if self.handle_completion_key(key):
+                return
+            # Editing keys change the line, then narrow the popup.
+            if key in (curses.KEY_BACKSPACE, 127, 8) or (
+                is_text(key) and chr(key).isprintable()
+            ):
+                self.handle_cmd_key_line(key)
+                self.refresh_completions()
+                return
+            self.cmd_completions = []
+        self.handle_cmd_key_line(key)
+
+    def handle_cmd_key_line(self, key: int) -> None:
+        p = self.panels[self.active]
         if self.cmd_search is not None:
             self.handle_cmd_search_key(key)
             return

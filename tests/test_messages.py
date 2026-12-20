@@ -97,6 +97,36 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(copied, [path])  # the clipboard gets no quotes
         self.assertEqual(a.opened[0]["message"], f'copied (pbcopy):\n"{path}"')
 
+    def test_copy_name_copies_names_only(self):
+        a = app()
+        files = [xc.VFile(".."), xc.VFile("a b.txt"), xc.VFile("c.txt")]
+        panel = types.SimpleNamespace(
+            files=files,
+            tagged={},
+            selected_file=lambda: files[1],
+            disk_path=lambda n: "/x/" + n,
+        )
+        a.panels = [panel]
+        a.active = 0
+        copied = []
+        orig = xc.copy_to_clipboard
+        xc.copy_to_clipboard = lambda text: copied.append(text) or "pbcopy"
+        try:
+            a.action_copy_name()  # the file under the cursor
+            panel.tagged = {"a b.txt": True, "c.txt": True}
+            a.action_copy_name()  # the tagged files, quoted if needed
+            panel.selected_file = lambda: files[0]
+            panel.tagged = {}
+            a.action_copy_name()  # .. is never copied
+        finally:
+            xc.copy_to_clipboard = orig
+        self.assertEqual(copied, ["a b.txt", '"a b.txt" c.txt'])
+        a.flush_messages()
+        self.assertEqual(
+            a.opened[0]["message"],
+            'copied (pbcopy):\n"a b.txt"\ncopied (pbcopy):\n"a b.txt"\n"c.txt"',
+        )
+
     def test_long_path_wraps_at_width_not_at_hyphens(self):
         a = app()
         path = "/" + "a-b" * 30
@@ -218,6 +248,79 @@ class PathFilterTests(unittest.TestCase):
         self.assertTrue(xc.edit_filter(buf, 23))
         self.assertEqual(buf, [])
         self.assertFalse(xc.edit_filter(buf, xc.curses.KEY_UP))
+
+
+class CompletionPopupTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        for n in ("folder-alpha", "folder-beta"):
+            (d / n).mkdir()
+        for i in range(30):
+            (d / f"file-{i:02}.txt").write_text("")
+        a: Any = xc.App.__new__(xc.App)
+        a.cmd_line = []
+        a.cmd_cursor = 0
+        a.cmd_completions = []
+        a.comp_cursor = a.comp_offset = 0
+        a.comp_typed = ""
+        a.shell_cwd = lambda: self.tmp.name
+        a.panels = [types.SimpleNamespace(selected_file=lambda: None)]
+        a.active = 0
+        self.app = a
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def type(self, text):
+        self.app.cmd_insert_string(text)
+
+    def line(self):
+        return "".join(self.app.cmd_line)
+
+    def test_several_matches_open_the_popup(self):
+        self.type("ls f")
+        self.app.complete_cmd()
+        self.assertEqual(len(self.app.cmd_completions), 32)
+        self.assertEqual(self.line(), "ls f")  # no longer common start
+
+    def test_common_prefix_then_enter_inserts_folder(self):
+        self.type("ls fo")
+        self.app.complete_cmd()
+        self.assertEqual(self.line(), "ls folder-")
+        self.assertEqual(
+            self.app.cmd_completions,
+            [("folder-alpha", True), ("folder-beta", True)],
+        )
+        self.app.handle_completion_key(9)  # Tab: next
+        self.app.handle_completion_key(10)  # Enter
+        self.assertEqual(self.line(), "ls folder-beta/")
+        self.assertEqual(self.app.cmd_completions, [])
+
+    def test_typing_narrows_and_esc_keeps_the_line(self):
+        self.type("cat fi")
+        self.app.complete_cmd()
+        self.assertEqual(self.line(), "cat file-")
+        self.type("1")
+        self.app.refresh_completions()
+        self.assertEqual(len(self.app.cmd_completions), 10)  # 10..19
+        self.app.handle_completion_key(xc.curses.KEY_END)
+        self.app.handle_completion_key(10)
+        self.assertEqual(self.line(), "cat file-19.txt ")
+        self.type("fi")
+        self.app.complete_cmd()
+        self.app.handle_completion_key(27)
+        self.assertEqual(self.app.cmd_completions, [])
+        self.assertEqual(self.line(), "cat file-19.txt file-")
+
+    def test_no_match_closes(self):
+        self.type("ls fo")
+        self.app.complete_cmd()
+        self.type("zz")
+        self.app.refresh_completions()
+        self.assertEqual(self.app.cmd_completions, [])
 
 
 if __name__ == "__main__":

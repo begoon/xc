@@ -151,11 +151,12 @@ Menus that open from a key (`x`, `e`, `b`, `r`, `,`, `H`, `F2`) pop up at the cu
 | `,`                    | Sort menu: name, extension, size, time, reverse |
 | `.`                    | Show / hide dot files                        |
 | `f`                    | Filter the panel by a glob (e.g. `*.py`; empty clears) |
+| `F`                    | Clear the panel filter                       |
 | `T`                    | Toggle color theme (`borland` / `classic`)   |
 | `h` / `F1`             | Help                                         |
 | `q` / `F10`            | Quit                                         |
 
-The sort order is per panel; it, the dot file setting and the directory history are saved in `~/.xc/xc.json`. The filter is shown in the panel title and keeps directories visible. All keys can be changed in `~/.xc/xc.conf` (see [Configuration](#configuration-xcconf)).
+The sort order is per panel; it, the dot file setting and the directory history are saved in `~/.xc/xc.json`. The filter is shown in the panel title in white on red (`[*.py]`), so an active filter is hard to miss, and keeps directories visible; `F` clears it. All keys can be changed in `~/.xc/xc.conf` (see [Configuration](#configuration-xcconf)).
 
 ### File operations (`x`)
 
@@ -170,9 +171,9 @@ Press `x` to open the **command** menu (or use the function keys above):
 | `t` | **Touch** (`Shift-F4`) -- create an empty file                             |
 | `p` | **Chmod** (`P`) -- change file permissions                                 |
 | `r` | **Rename** (`Shift-F6`) -- rename the selected file                        |
-| `g` | **Chdir** -- type a path to navigate to                                    |
+| `g` | **Chdir** (`g` in the panels) -- type a path to navigate to             |
 
-`Y` copies the full path of the file under the cursor (or of the tagged files) to the clipboard, with `pbcopy`, `wl-copy`, `xclip` or `xsel`, or with the OSC 52 escape sequence, which most terminals support even over ssh.
+`Y` copies the full path of the file under the cursor (or of the tagged files) to the clipboard, and `y` copies just the file name(s), with `pbcopy`, `wl-copy`, `xclip` or `xsel`, or with the OSC 52 escape sequence, which most terminals support even over ssh.
 
 Copy and move operations use the inactive panel's current path as the default destination. A prompt lets you edit the destination before confirming.
 When both panels are local, replace the destination with a new filename to make a copy in the active directory. Relative paths also start from the active directory.
@@ -318,7 +319,7 @@ Both modes expand [macros](#macros) (`%f`, `%F`, `%m`, ...). The command runs in
 
 | Key (command line)  | Action                                                     |
 | ------------------- | ---------------------------------------------------------- |
-| `Tab`               | Complete the path (or command) before the cursor; with nothing typed, insert the file name. Several matches are listed above the line |
+| `Tab`               | Complete the path (or command) before the cursor; with nothing typed, insert the file name. Several matches open a popup (see below) |
 | `Ctrl-R`            | Reverse search in the history; `Ctrl-R` again for older matches, `Enter` runs, `Esc` cancels |
 | `Ctrl-P` / `Ctrl-N` | Previous / next command from the history                   |
 | `Esc` `Enter`       | Insert the tagged file names (or the current one)          |
@@ -326,6 +327,8 @@ Both modes expand [macros](#macros) (`%f`, `%F`, `%m`, ...). The command runs in
 | `Up` / `Down`       | Move the panel cursor                                      |
 | `Ctrl-A` / `Ctrl-E` / `Home` / `End` | Start / end of the line                   |
 | `Ctrl-U` / `Ctrl-K` / `Ctrl-W` / `Delete` | Delete to the start / to the end / the word before / the character |
+
+When `Tab` finds several matches, it inserts their common start and opens a **completion popup** above the word: a scrollable list (folders end with `/`) with a `3/60` counter. `Up` / `Down`, `PgUp` / `PgDn`, `Home` / `End` and `Tab` / `Shift-Tab` move; `Enter` inserts the selected name (a folder gets `/`, a file a space); typing or `Backspace` edits the line and narrows the list; `Esc` closes it and returns to the line.
 
 With `"pause": "error"` in `~/.xc/xc.conf`, xc waits for a key after a `;` command that failed (`"always"` after every command; the default `"never"` returns at once, and `Esc` `Esc` shows the output).
 
@@ -345,7 +348,7 @@ Once on the main screen you can scroll through your terminal's history as usual.
 
 ### Search (`/`)
 
-Press `/` to start a quick search. Type characters: the cursor jumps to the first name starting with them, or else to the first name containing them (any case). `Ctrl-S` or `Down` goes to the next match, `Ctrl-R` or `Up` to the previous one; the line shows the match count. `Enter` enters a directory (or puts a file name on the command line), `Esc` stops, and any other key stops the search and does its usual job.
+Press `/` to start a quick search. Type characters: the cursor jumps to the first name starting with them, or else to the first name containing them (any case). `Ctrl-S` or `Down` goes to the next match, `Ctrl-R` or `Up` to the previous one; the `Search:` prompt and the match count replace the file details on the panel's bottom line. `Enter` enters a directory (or puts a file name on the command line), `Esc` stops, and any other key stops the search and does its usual job.
 
 ### Search (`s` / `S`)
 
@@ -472,7 +475,7 @@ Keys, menus, bookmarks and the editor/viewer are configured in `~/.xc/xc.conf` (
 | `menus`     | Menu name → items. A menu named like a built-in one (`command`, `edit/view`, `file`, `go`, `search`, `tools`, `help`) replaces it; `user` is the `F2` menu. Each item has `key` (one character), `label`, and one of `cmd` (with optional `"pager": true` or `"background": true`), `action`, `menu` (a submenu) or `path` (go to a directory). `{"label": "-"}` is a separator |
 | `bookmarks` | Items for the `b` menu (`key`, `label`, `path`); replaces the default list |
 
-The built-in action names are shown by `F1` and are: `up`, `down`, `page-up`, `page-down`, `half-page-up`, `half-page-down`, `top`, `bottom`, `enter`, `parent`, `switch-panel`, `back`, `dir-history`, `chdir`, `sync-panels`, `swap-panels`, `reload`, `tag`, `tag-all`, `untag-all`, `invert-tags`, `dir-size`, `view`, `edit`, `copy`, `move`, `mkdir`, `delete`, `rename`, `touch`, `chmod`, `copy-path`, `menu-bar`, `user-menu`, `command-menu`, `edit-menu`, `bookmarks`, `remotes`, `sort-menu`, `quick-search`, `filter`, `find-files`, `grep`, `shell`, `pager`, `main-screen`, `processes`, `path-viewer`, `env-viewer`, `edit-config`, `toggle-hidden`, `toggle-theme`, `sort-name`, `sort-ext`, `sort-size`, `sort-time`, `sort-reverse`, `help`, `quit`.
+The built-in action names are shown by `F1` and are: `up`, `down`, `page-up`, `page-down`, `half-page-up`, `half-page-down`, `top`, `bottom`, `enter`, `parent`, `switch-panel`, `back`, `dir-history`, `chdir`, `sync-panels`, `swap-panels`, `reload`, `tag`, `tag-all`, `untag-all`, `invert-tags`, `dir-size`, `view`, `edit`, `copy`, `move`, `mkdir`, `delete`, `rename`, `touch`, `chmod`, `copy-path`, `copy-name`, `menu-bar`, `user-menu`, `command-menu`, `edit-menu`, `bookmarks`, `remotes`, `sort-menu`, `quick-search`, `filter`, `clear-filter`, `find-files`, `grep`, `shell`, `pager`, `main-screen`, `processes`, `path-viewer`, `env-viewer`, `edit-config`, `toggle-hidden`, `toggle-theme`, `sort-name`, `sort-ext`, `sort-size`, `sort-time`, `sort-reverse`, `help`, `quit`.
 
 The help screen (`F1`) lists the keys as they are bound, including yours, and the menus show each item's shortcut, so they stay in sync with your configuration.
 

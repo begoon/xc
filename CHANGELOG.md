@@ -6,6 +6,25 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `F` clears the panel filter (also Search -> clear filter).
+- `y` copies the file name only (or the tagged names) to the clipboard;
+  `Y` still copies the full path.
+- `g` opens "Go to directory..." straight from the panels.
+
+### Changed
+
+- `Tab` completion on the command line with several matches opens a
+  scrollable popup instead of a list that did not fit: arrows and `Tab`
+  select, `Enter` inserts, typing narrows the list, `Esc` returns to the
+  line.
+- The quick search prompt (`/`) is shown on the panel's bottom line, where
+  the file details are, instead of the command line.
+- Key names in the help window (`h`, `F1`) are yellow.
+- An active panel filter is shown as white on red `[*.py]` in the panel
+  title, and stays visible when the title is shortened.
+
 ## [0.2.60] - 2026-12-20
 
 Re-release of 0.2.59, which did not reach PyPI because a test of the SSH
