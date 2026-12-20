@@ -169,9 +169,23 @@ class SSHHelperTests(unittest.TestCase):
         ast.parse(src, feature_version=(3, 6))
 
     def test_uses_nothing_from_xc(self):
-        refs = inspect.getclosurevars(xc.ssh_helper)
-        self.assertEqual(refs.globals, {})
-        self.assertEqual(refs.nonlocals, {})
+        # Every global the helper (and its nested functions) loads must be
+        # a builtin: the server runs its source alone. Walk the bytecode;
+        # inspect.getclosurevars counts local imports as globals on 3.11.
+        import builtins
+        import dis
+
+        def global_loads(code):
+            for ins in dis.get_instructions(code):
+                if ins.opname in ("LOAD_GLOBAL", "LOAD_NAME"):
+                    yield ins.argval
+            for const in code.co_consts:
+                if inspect.iscode(const):
+                    yield from global_loads(const)
+
+        used = set(global_loads(xc.ssh_helper.__code__))
+        self.assertEqual(used - set(dir(builtins)), set())
+        self.assertEqual(xc.ssh_helper.__code__.co_freevars, ())
 
     def test_commands(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -49,7 +49,7 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 ### SSHFS server helper
 
 - `SSHFS` lists with `ls -la` and reads with `cat` (no python needed); metadata, symlinks and uploads run `ssh_helper(argv)` on the server: `ssh_helper_command(*args)` sends `inspect.getsource(ssh_helper)` via `python3 -c` with the arguments `shlex.quote`d. Subcommands `stat`, `setmeta`, `symlink`, `write`; errors exit with one line (`<cmd>: <error>`), no traceback
-- `ssh_helper` is a normal, black-formatted function but must stay self-contained: stdlib imports inside it, no globals from xc.py, no annotations, Python 3.6 syntax. `SSHHelperTests` (tests/test_transfer.py) checks the 3.6 grammar, `inspect.getclosurevars` (no globals), and runs every subcommand through `/bin/sh`
+- `ssh_helper` is a normal, black-formatted function but must stay self-contained: stdlib imports inside it, no globals from xc.py, no annotations, Python 3.6 syntax. `SSHHelperTests` (tests/test_transfer.py) checks the 3.6 grammar, that every global the bytecode loads (nested functions too) is a builtin (not `inspect.getclosurevars`: on 3.11 it reports local imports as globals), and runs every subcommand through `/bin/sh`
 - `SSHFS._run`/`_popen` take `what=` to name the command in the log instead of the helper source
 
 ### SFTPFS
