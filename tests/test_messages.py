@@ -74,6 +74,151 @@ class MessageTests(unittest.TestCase):
         self.assertGreater(len(lines), 1)
         self.assertTrue(all(len(line) <= 72 for line in lines))
 
+    def test_copied_path_is_quoted_on_its_own_line(self):
+        a = app()
+        a.panels = [
+            types.SimpleNamespace(
+                files=[xc.VFile("solid-fee-calculator.zip")],
+                tagged={},
+                selected_file=lambda: xc.VFile("solid-fee-calculator.zip"),
+                disk_path=lambda n: "/Users/x/github/grafana/dist/" + n,
+            )
+        ]
+        a.active = 0
+        copied = []
+        orig = xc.copy_to_clipboard
+        xc.copy_to_clipboard = lambda text: copied.append(text) or "pbcopy"
+        try:
+            a.action_copy_path()
+        finally:
+            xc.copy_to_clipboard = orig
+        a.flush_messages()
+        path = "/Users/x/github/grafana/dist/solid-fee-calculator.zip"
+        self.assertEqual(copied, [path])  # the clipboard gets no quotes
+        self.assertEqual(a.opened[0]["message"], f'copied (pbcopy):\n"{path}"')
+
+    def test_long_path_wraps_at_width_not_at_hyphens(self):
+        a = app()
+        path = "/" + "a-b" * 30
+        a.show_info(f'copied:\n"{path}"')
+        a.flush_messages()
+        lines = a.opened[0]["message"].split("\n")
+        self.assertEqual(len(lines[1]), 72)
+        self.assertEqual("".join(lines[1:]), f'"{path}"')
+
+
+class McLookTests(unittest.TestCase):
+    def test_directories_render_as_slash_name(self) -> None:
+        up = xc.VFile("..", file_type=xc.FILE_TYPE_DIR)
+        sub = xc.VFile("build", file_type=xc.FILE_TYPE_DIR)
+        f = xc.VFile("notes.txt", size=2)
+        self.assertTrue(xc.render_file(up, 40).startswith("/.. "))
+        self.assertTrue(xc.render_file(sub, 40).startswith("/build "))
+        self.assertNotIn("build/", xc.render_file(sub, 40))
+        self.assertTrue(xc.render_file(f, 40).startswith(" notes.txt "))
+
+    def test_quote_name(self) -> None:
+        self.assertEqual(xc.quote_name("a b.zip"), '"a b.zip"')
+        q = xc.quote_name("x" * 100 + ".zip", 20)
+        self.assertEqual(len(q), 22)
+        self.assertTrue(q.endswith('~.zip"'))
+
+
+class EnvFilterTests(unittest.TestCase):
+    ENV = [
+        ("HOME", "/Users/x"),
+        ("PATH", "/usr/bin:/opt/homebrew/bin"),
+        ("TERM", "xterm-256color"),
+        ("XC_THEME", "borland"),
+    ]
+
+    def test_empty_filter_keeps_all(self):
+        self.assertEqual(xc.filter_env(self.ENV, "  "), self.ENV)
+
+    def test_words_match_key_or_value_case_insensitive(self):
+        self.assertEqual(
+            [k for k, _ in xc.filter_env(self.ENV, "home")], ["HOME", "PATH"]
+        )
+        self.assertEqual(
+            [k for k, _ in xc.filter_env(self.ENV, "path brew")], ["PATH"]
+        )
+        self.assertEqual(
+            [k for k, _ in xc.filter_env(self.ENV, "theme=")], ["XC_THEME"]
+        )
+
+    def test_minus_word_excludes(self):
+        self.assertEqual(
+            [k for k, _ in xc.filter_env(self.ENV, "home -path")], ["HOME"]
+        )
+
+    def test_processes_filter_unchanged(self):
+        p = xc.ProcInfo(pid=42, user="root", command="/usr/sbin/sshd -D")
+        p.ports = ["tcp:22"]
+        self.assertEqual(xc.filter_processes([p], "sshd tcp:22 42"), [p])
+        self.assertEqual(xc.filter_processes([p], "sshd -root"), [])
+
+
+class PathFilterTests(unittest.TestCase):
+    def entries(self):
+        return [
+            xc.PathEntry(
+                "/opt/homebrew/bin", True, 3, ["brew", "python3", "rg"]
+            ),
+            xc.PathEntry("/usr/bin", True, 2, ["python3", "ls"]),
+            xc.PathEntry("/Users/x/.cargo/bin", True, 1, ["cargo"]),
+            xc.PathEntry("/missing", False, 0),
+        ]
+
+    def paths(self, query):
+        return [e.path for e in xc.filter_path_entries(self.entries(), query)]
+
+    def test_matches_path_or_executable_names(self):
+        self.assertEqual(
+            self.paths("python"), ["/opt/homebrew/bin", "/usr/bin"]
+        )
+        self.assertEqual(self.paths("cargo"), ["/Users/x/.cargo/bin"])
+        self.assertEqual(self.paths("MISSING"), ["/missing"])
+        self.assertEqual(len(self.paths("")), 4)
+
+    def test_minus_word_excludes(self):
+        self.assertEqual(self.paths("python -brew"), ["/usr/bin"])
+
+    def test_filter_names(self):
+        names = ["python3", "python3-config", "pip3", "ls"]
+        self.assertEqual(xc.filter_names(names, "py -config"), ["python3"])
+        self.assertEqual(xc.filter_names(names, ""), names)
+
+    def test_list_path_entries_keeps_names(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            for name, mode in (("tool", 0o755), ("data", 0o644)):
+                path = os.path.join(d, name)
+                Path(path).write_text("")
+                os.chmod(path, mode)
+            os.mkdir(os.path.join(d, "sub"))
+            old = os.environ.get("PATH", "")
+            os.environ["PATH"] = d + os.pathsep + d + "/nope"
+            try:
+                found = xc.list_path_entries()
+            finally:
+                os.environ["PATH"] = old
+        self.assertEqual(found[0].names, ["tool"])
+        self.assertEqual(found[0].count, 1)
+        self.assertFalse(found[1].exists)
+
+    def test_edit_filter(self):
+        buf: list[str] = []
+        self.assertTrue(xc.edit_filter(buf, xc.CharKey(ord("a"))))
+        self.assertTrue(xc.edit_filter(buf, xc.CharKey(ord("b"))))
+        self.assertEqual(buf, ["a", "b"])
+        self.assertTrue(xc.edit_filter(buf, 127))
+        self.assertEqual(buf, ["a"])
+        self.assertTrue(xc.edit_filter(buf, 23))
+        self.assertEqual(buf, [])
+        self.assertFalse(xc.edit_filter(buf, xc.curses.KEY_UP))
+
 
 if __name__ == "__main__":
     unittest.main()

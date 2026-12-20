@@ -159,9 +159,12 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 
 - `list_path_entries()` splits `$PATH` on `os.pathsep`, deduplicates, and counts executable files (`st_mode & 0o111`, non-dir) per directory. Missing directories produce a `PathEntry(exists=False)`.
 - `list_executables(path)` returns sorted executable file names in a directory.
+- `PathEntry.names` keeps the executables (from `list_executables`), `count = len(names)`. Filters: `path_filter` (outer, `filter_path_entries()` matches the path or any name) and `path_exe_filter` (inner, `filter_names()`); `current_path_filtered()`/`current_exe_filtered()`, cursors index the filtered lists. With a filter, the outer count column is `<matching names> of <count>`; `Enter` starts the inner filter empty
+- List modal filters share `filter_words()`/`matches_words()` (words + `-word`), `edit_filter(buf, key)` (printable appends, Backspace, `Ctrl-W` clears) and `App._draw_filter_row()` (`> Filter: ...` with the text cursor)
 - Modal state on `App`: `path_mode`, `path_entries`, `path_cursor`, `path_offset`, plus nested `path_exe_mode`, `path_exe_list`, `path_exe_cursor`, `path_exe_offset`, `path_exe_path`.
 - Enter on an existing PATH entry opens a second modal (drawn on top via `draw_path_exe_modal`) with the executables list. Esc dismisses the inner modal first, then the outer one.
 - `_draw_box(x0, y0, w, h, title)` is a helper used by both modals for the framed rectangle with centered title.
+- Bottom-frame key hints use `App.draw_hints(right, y, [(key, label), ...], left)`: `" Enter Executables  Esc Close "` in the F-key bar colors (`CP_KEYNUM` keys, `CP_KEYLABEL` labels), right-aligned, dropping leading items that would overlap the left footer
 - `Left`/`Right` act as PgUp/PgDn in both the paths and executables modals.
 
 ### Modal input dialog
@@ -202,7 +205,8 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 ### Env variables viewer (`k`)
 
 - `list_current_env()` returns `sorted(os.environ.items())`.
-- Modal state on `App`: `envv_mode`, `envv_list`, `envv_cursor`, `envv_offset`.
+- Modal state on `App`: `envv_mode`, `envv_list`, `envv_cursor`, `envv_offset`, `envv_filter`.
+- Filter row at the top like the processes modal: `filter_env(entries, query)` keeps `KEY=value` rows matching every word, `-word` excludes (`filter_words()`/`matches_words()` are shared with `filter_processes`). `current_env_filtered()`; the cursor indexes the filtered list. Printable keys edit the filter (no focus switching: the list has no letter commands), `Backspace` deletes, `Ctrl-W` clears.
 - List rows render as `KEY=value` middle-truncated via `shorten_middle()`; below the list the full value wraps across a fixed-height area. An overflow indicator (`... +N chars`) appears on the last line if the value is longer than the full-value area.
 - Bound to `k` (action `env-viewer`).
 
@@ -217,8 +221,9 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 ### Turbo Vision layout
 
 - Row 0 menu bar (`draw_menu_bar`), panels on rows 1..h-3, row h-2 command/message line (`draw_cmd_line`), row h-1 F-key bar (`draw_key_bar`). `Panel.visible_rows = h - 5` (frame, header, info line)
-- `draw_panel`: double frame (`FRAME_DOUBLE`) on the active panel, column header with sort arrow, junctions drawn before the title, scroll bar, `draw_file_info` line, bottom frame with pos/count and free space or tagged size
+- `draw_panel`: double frame (`FRAME_DOUBLE`) on the active panel, the path title on the left (`x + 2`, as in mc), column header with sort arrow, column lines end without junctions at the bottom separator, top `┬` junctions only on the single (inactive) frame, scroll bar, `draw_file_info` line, bottom frame with pos/count and free space or tagged size
 - `disable_terminal_rep()` (start of `main`): ncurses < 6.1 (python-build-standalone ships 6.0) emits the terminfo `rep` capability for runs of non-ASCII chars with the code point cut to a byte (`═`→`P`, `─`→NUL). It NULLs `rep` in `cur_term`'s string table via ctypes (pointer from C `tigetstr`). Reproduce with a terminfo entry that has `rep` (pyte with plain macOS `xterm-256color` hides it)
+- `render_file` shows directories as `/name` (`/..`), mc style. Menus (`draw_menu_box`) use double frames with `╟─╢` separators. Dialog messages quote file names on their own line via `quote_name()` (delete: `Delete file` / `"name"?`, centered); `flush_messages` wraps with `break_on_hyphens=False` so paths only break at the width; the copy-path message is `copied (<how>):` plus one quoted path per line
 - `_draw_shadow` uses `chgat` (text shows through dimmed); `_draw_box(..., double=True)`; `draw_dialog` centers buttons (width 10, ▄/▀ shadows), `[■]` close box, `▐↓▌` history button, `[X]` checkboxes
 - Extra color pairs `CP_HOTKEY`..`CP_KEYLABEL` are defined in both themes
 

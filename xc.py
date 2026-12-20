@@ -427,6 +427,11 @@ def pad_or_truncate(s: str, width: int) -> str:
     return s + " " * (width - text_width(s))
 
 
+def quote_name(name: str, width: int = 60) -> str:
+    """A file name for a dialog message: in double quotes, shortened."""
+    return '"' + shorten_name(name, width) + '"'
+
+
 def render_file(f: VFile, width: int, dir_size: int = -1) -> str:
     if f.mod_time:
         dt = datetime.fromtimestamp(f.mod_time)
@@ -440,11 +445,12 @@ def render_file(f: VFile, width: int, dir_size: int = -1) -> str:
 
     prefix = " "
     if f.is_dir():
+        prefix = "/"  # mc style: /name, /..
         if dir_size >= 0:
             size_str = format_size(dir_size).rjust(size_width)
         else:
             size_str = "<DIR>".rjust(size_width)
-        name_ext = pad_or_truncate(f.name + "/", name_ext_width)
+        name_ext = pad_or_truncate(f.name, name_ext_width)
     elif f.is_symlink():
         prefix = "@"
         size_str = "<LNK>".rjust(size_width)
@@ -2338,7 +2344,7 @@ class JBaseFS(VFS):
             ]
         record, node, depth = self._node(path)
         if depth and not self._is_dir(node, depth):
-            raise OSError(f"not a directory: {path}")
+            raise OSError(f'not a directory:\n"{path}"')
         pieces = node.split(JBASE_MARKS[depth])
         # Zero padding keeps the positions in order when sorted by name
         width = len(str(len(pieces)))
@@ -4620,7 +4626,7 @@ class Panel:
             os.path.join(self.local_dir(), expand_home(path.strip()))
         )
         if not os.path.isdir(target):
-            self.report_error(OSError(f"not a directory: {path}"))
+            self.report_error(OSError(f'not a directory:\n"{path}"'))
             return False
         while self.stack:
             self.fs.release()
@@ -5375,33 +5381,54 @@ def get_process_env(pid: int, command: str) -> list[tuple[str, str]]:
     return pairs_m
 
 
-def filter_processes(procs: list[ProcInfo], query: str) -> list[ProcInfo]:
-    tokens = [w for w in query.lower().split() if w]
+def filter_words(query: str) -> tuple[list[str], list[str]]:
+    """Split a filter into words that must match and `-word`s that must
+    not (case-insensitive)."""
     includes: list[str] = []
     excludes: list[str] = []
-    for t in tokens:
+    for t in query.lower().split():
         if t.startswith("-") and len(t) > 1:
             excludes.append(t[1:])
         else:
             includes.append(t)
+    return includes, excludes
+
+
+def matches_words(hay: str, includes: list[str], excludes: list[str]) -> bool:
+    return all(w in hay for w in includes) and not any(
+        w in hay for w in excludes
+    )
+
+
+def filter_processes(procs: list[ProcInfo], query: str) -> list[ProcInfo]:
+    includes, excludes = filter_words(query)
     if not includes and not excludes:
         return procs
-    out = []
-    for p in procs:
-        hay = (
-            p.command.lower()
-            + " "
-            + " ".join(p.ports).lower()
-            + " "
-            + str(p.pid)
-            + " "
-            + p.user.lower()
+    return [
+        p
+        for p in procs
+        if matches_words(
+            " ".join(
+                [p.command, " ".join(p.ports), str(p.pid), p.user]
+            ).lower(),
+            includes,
+            excludes,
         )
-        if all(w in hay for w in includes) and not any(
-            w in hay for w in excludes
-        ):
-            out.append(p)
-    return out
+    ]
+
+
+def filter_env(
+    entries: list[tuple[str, str]], query: str
+) -> list[tuple[str, str]]:
+    """Variables whose `KEY=value` has every word and no `-word`."""
+    includes, excludes = filter_words(query)
+    if not includes and not excludes:
+        return entries
+    return [
+        (k, v)
+        for k, v in entries
+        if matches_words(f"{k}={v}".lower(), includes, excludes)
+    ]
 
 
 @dataclass
@@ -5409,23 +5436,7 @@ class PathEntry:
     path: str
     exists: bool
     count: int
-
-
-def _count_executables(expanded: str) -> int:
-    count = 0
-    try:
-        names = os.listdir(expanded)
-    except OSError:
-        return 0
-    for name in names:
-        full = os.path.join(expanded, name)
-        try:
-            st = os.stat(full)
-        except OSError:
-            continue
-        if not stat.S_ISDIR(st.st_mode) and (st.st_mode & 0o111):
-            count += 1
-    return count
+    names: list[str] = field(default_factory=list)  # executables
 
 
 def list_path_entries() -> list[PathEntry]:
@@ -5441,10 +5452,52 @@ def list_path_entries() -> list[PathEntry]:
         if not os.path.isdir(expanded):
             entries.append(PathEntry(path=p, exists=False, count=0))
             continue
+        names = list_executables(p)
         entries.append(
-            PathEntry(path=p, exists=True, count=_count_executables(expanded))
+            PathEntry(path=p, exists=True, count=len(names), names=names)
         )
     return entries
+
+
+def filter_path_entries(
+    entries: list[PathEntry], query: str
+) -> list[PathEntry]:
+    """PATH directories whose path or executable names contain every word
+    and none of the `-word`s."""
+    includes, excludes = filter_words(query)
+    if not includes and not excludes:
+        return entries
+    return [
+        e
+        for e in entries
+        if matches_words(
+            "\n".join([e.path] + e.names).lower(), includes, excludes
+        )
+    ]
+
+
+def filter_names(names: list[str], query: str) -> list[str]:
+    """Names that contain every word and none of the `-word`s."""
+    includes, excludes = filter_words(query)
+    if not includes and not excludes:
+        return names
+    return [n for n in names if matches_words(n.lower(), includes, excludes)]
+
+
+def edit_filter(buf: list[str], key: int) -> bool:
+    """Apply a key to a modal's filter text: printable characters append,
+    Backspace deletes, Ctrl-W clears. True if the key was used."""
+    if key in (curses.KEY_BACKSPACE, 127, 8):
+        if buf:
+            buf.pop()
+        return True
+    if key == 23:  # Ctrl-W
+        buf.clear()
+        return True
+    if is_text(key) and chr(key).isprintable():
+        buf.append(chr(key))
+        return True
+    return False
 
 
 def list_current_env() -> list[tuple[str, str]]:
@@ -5826,6 +5879,9 @@ class App:
         self.envv_list: list[tuple[str, str]] = []
         self.envv_cursor = 0
         self.envv_offset = 0
+        self.envv_filter: list[str] = []
+        self.path_filter: list[str] = []
+        self.path_exe_filter: list[str] = []
         # PATH viewer modal
         self.path_mode = False
         self.path_entries: list[PathEntry] = []
@@ -6066,7 +6122,13 @@ class App:
                 self.action_touch,
                 ("Shift-F4",),
             ),
-            B("chmod", "change permissions", files, self.action_chmod),
+            B(
+                "chmod",
+                "change permissions",
+                files,
+                self.action_chmod,
+                ("P",),
+            ),
             B(
                 "copy-path",
                 "copy path to clipboard",
@@ -6771,7 +6833,8 @@ class App:
             else paths[0]
         )
         how = copy_to_clipboard(text)
-        self.show_info(f"copied ({how}): {text}")
+        quoted = "\n".join(f'"{x}"' for x in paths)
+        self.show_info(f"copied ({how}):\n{quoted}")
 
     def action_toggle_hidden(self) -> None:
         self.show_hidden = not self.show_hidden
@@ -7156,7 +7219,8 @@ class App:
         name = os.path.basename(dst_path.rstrip("/")) or dst_path
         msg = "\n".join(
             [
-                f"Target already exists: {shorten_name(name, 40)}",
+                "Target already exists:",
+                quote_name(name),
                 "",
                 fmt("new:     ", new_info),
                 fmt("existing:", existing_info),
@@ -7247,7 +7311,10 @@ class App:
         lines: list[str] = []
         for text in texts[:8]:
             for part in text.split("\n"):
-                lines += textwrap.wrap(part, width) or [""]
+                # break_on_hyphens=False: wrap paths at width, not at "-"
+                lines += textwrap.wrap(part, width, break_on_hyphens=False) or [
+                    ""
+                ]
         if more > 0:
             lines.append(f"... and {more} more")
         self.open_dialog(
@@ -8007,7 +8074,9 @@ class App:
                 try:
                     os.unlink(staging)
                 except OSError as e:
-                    self.set_error(f"copy cleanup failed for {staging}: {e}")
+                    self.set_error(
+                        f'copy cleanup failed for\n"{staging}":\n{e}'
+                    )
         return True
 
     def _copy_dir(
@@ -8142,15 +8211,17 @@ class App:
             f = p.selected_file()
             if f and f.name != "..":
                 name = f.name
+                kind = "directory" if f.is_dir() else "file"
                 self.open_dialog(
                     title="Delete",
-                    message=f"Delete {name}?",
+                    message=f"Delete {kind}\n{quote_name(name)}?",
                     labels=[],
                     initials=[],
                     buttons=["Delete", "Cancel"],
                     action=lambda vals, n=name: self._do_remove([n]),
                     danger=True,
                 )
+                self.dlg_center = True
 
     def _do_remove(self, names: list[str]) -> None:
         self.op_cancelled = False
@@ -8760,6 +8831,29 @@ class App:
             items.append((str(n), label))
         return items
 
+    def draw_hints(
+        self, right: int, y: int, items: list[tuple[str, str]], left: int = 0
+    ) -> None:
+        """Key hints on a window's bottom frame, ending before `right`, in
+        the F-key bar's colors: " Enter Executables  Esc Close ". Leading
+        items are dropped when they would not fit after `left`."""
+        attr_key = curses.color_pair(CP_KEYNUM)
+        attr_label = curses.color_pair(CP_KEYLABEL)
+
+        def width(its: list[tuple[str, str]]) -> int:
+            return sum(len(k) + len(l) + 3 for k, l in its)
+
+        while items and right - width(items) < left:
+            items = items[1:]
+        if not items:
+            return
+        x = right - width(items)
+        for k, label in items:
+            self.safe_addstr(y, x, " ", attr_label)
+            self.safe_addstr(y, x + 1, k, attr_key)
+            self.safe_addstr(y, x + 1 + len(k), f" {label} ", attr_label)
+            x += len(k) + len(label) + 3
+
     def draw_key_bar(self, y: int, w: int) -> None:
         """Function key bar: "F1 Help  F2 User ..." (Turbo Vision status
         line), or mc-style numbered slots when the line is too narrow."""
@@ -8860,17 +8954,18 @@ class App:
             bottom, x, fr["bl"] + fr["h"] * inner_w + fr["br"], attr_border
         )
 
-        for c in cols:  # column junctions under the title
-            self.safe_addstr(top, x + 1 + c, fr["ct"], attr_border)
+        if not active:  # a double top border has no junctions (mc)
+            for c in cols:
+                self.safe_addstr(top, x + 1 + c, fr["ct"], attr_border)
 
-        # Title: the path (and filter), centered like a Turbo Vision window.
+        # Title: the path (and filter), on the left as in mc.
         title = shorten_home(p.display_path())
         if p.filter:
             title += f" [{p.filter}]"
         title = " " + title + " "
         if text_width(title) > inner_w - 2:
             title = " …" + take_width_end(title, max(inner_w - 4, 1))
-        tx = x + (w - text_width(title)) // 2
+        tx = x + 2
         self.safe_addstr(top, tx, title, attr_cursor if active else attr_border)
 
         # Column header
@@ -8943,7 +9038,7 @@ class App:
                     style = attr_def
             self.draw_string(x + 1, row_y, line, inner_w, style)
 
-        # Column separators, joined to the frame like an mc/TV list.
+        # Column separators; they stop at the lines without junctions (mc).
         for c in cols:
             cx = x + 1 + c
             for row_y in range(y + 1, sep_y):
@@ -8952,7 +9047,6 @@ class App:
                 self.safe_addstr(
                     row_y, cx, "│", attr_cursor if on_cursor else attr_border
                 )
-            self.safe_addstr(sep_y, cx, "┴", attr_border)
 
         # Scroll bar on the right frame
         n = len(p.files)
@@ -9160,7 +9254,7 @@ class App:
         attr_key = curses.color_pair(CP_HOTKEY)
         attr_sel = curses.color_pair(CP_MENUSEL)
         attr_selkey = curses.color_pair(CP_MENUKEYSEL)
-        self._draw_box(x0, y0, box_w, box_h, "", attr, double=False)
+        self._draw_box(x0, y0, box_w, box_h, "", attr)
         attr_frame = curses.color_pair(CP_FRAME)  # as _draw_box's frame
         self._draw_shadow(x0, y0, box_w, box_h)
         inner_w = box_w - 2
@@ -9171,7 +9265,7 @@ class App:
             item = menu.items[idx]
             ry = y0 + 1 + i
             if item.label == "-":
-                self.safe_addstr(ry, x0, "├" + "─" * inner_w + "┤", attr_frame)
+                self.safe_addstr(ry, x0, "╟" + "─" * inner_w + "╢", attr_frame)
                 continue
             sel = idx == cursor
             a, ak = (attr_sel, attr_selkey) if sel else (attr, attr_key)
@@ -9418,7 +9512,7 @@ class App:
     def draw_proc_modal(self) -> None:
         h, w = self.scr.getmaxyx()
         box_w = max(60, w - 4)
-        box_h = max(20, h - 2)
+        box_h = max(20, h - 4)
         if box_w > w:
             box_w = w
         if box_h > h:
@@ -9622,14 +9716,16 @@ class App:
                     )
 
         # Footer hints
-        hints = "Tab:filter/list/env  k:kill  Ctrl-R:refresh  Esc:close"
-        self.draw_string(inner_x, y0 + box_h - 1, "", inner_w, attr_border)
-        self.draw_string(
-            x0 + box_w - 2 - len(hints),
+        self.draw_hints(
+            x0 + box_w - 2,
             y0 + box_h - 1,
-            hints,
-            len(hints),
-            attr,
+            [
+                ("Tab", "Focus"),
+                ("k", "Kill"),
+                ("Ctrl-R", "Refresh"),
+                ("Esc", "Close"),
+            ],
+            x0 + 2,
         )
 
         # Kill confirm overlay on the bottom line
@@ -9803,6 +9899,23 @@ class App:
         self.path_exe_cursor = 0
         self.path_exe_offset = 0
         self.path_exe_path = ""
+        self.path_filter = []
+        self.path_exe_filter = []
+
+    def current_path_filtered(self) -> list[PathEntry]:
+        return filter_path_entries(self.path_entries, "".join(self.path_filter))
+
+    def current_exe_filtered(self) -> list[str]:
+        return filter_names(self.path_exe_list, "".join(self.path_exe_filter))
+
+    def _draw_filter_row(self, x: int, y: int, w: int, buf: list[str]) -> None:
+        """The `> Filter: ...` line of a list modal, with the text cursor."""
+        label = "> Filter: "
+        text = "".join(buf)
+        self.draw_string(x, y, label + text, w, curses.color_pair(CP_MENU))
+        cur_x = x + len(label) + text_width(text)
+        if cur_x < x + w:
+            self.cursor_pos = (y, cur_x)
 
     def _draw_shadow(self, x0: int, y0: int, box_w: int, box_h: int) -> None:
         """Turbo Vision shadow: the cells right of and below the box keep
@@ -9835,8 +9948,8 @@ class App:
         attr: int | None = None,
         double: bool = True,
     ) -> None:
-        """Filled window with a frame (double for windows and dialogs,
-        single for menus) and a centered title."""
+        """Filled window with a frame (double unless double=False) and a
+        centered title."""
         if attr is None:
             attr = curses.color_pair(CP_MENU)
         attr_border = attr
@@ -10084,11 +10197,26 @@ class App:
 
         inner_x = x0 + 2
         inner_w = box_w - 4
-        list_top = y0 + 2
+        list_top = y0 + 4
         list_bottom = y0 + box_h - 2
-        list_visible = list_bottom - list_top
+        list_visible = max(list_bottom - list_top, 1)
+        query = "".join(self.path_filter)
+        if not self.path_exe_mode:
+            self._draw_filter_row(inner_x, y0 + 2, inner_w, self.path_filter)
+        else:
+            self.draw_string(
+                inner_x, y0 + 2, "> Filter: " + query, inner_w, attr
+            )
 
-        entries = self.path_entries
+        entries = self.current_path_filtered()
+        if not entries:
+            self.draw_string(
+                inner_x,
+                list_top,
+                "(no matches)" if self.path_entries else "(empty PATH)",
+                inner_w,
+                attr | curses.A_DIM,
+            )
         if self.path_cursor >= len(entries):
             self.path_cursor = max(0, len(entries) - 1)
         if self.path_cursor < self.path_offset:
@@ -10107,7 +10235,12 @@ class App:
                 break
             e = entries[idx]
             if e.exists:
-                info = f"{e.count} files"
+                if query.strip():
+                    # how many of its executables match by name
+                    n = len(filter_names(e.names, query))
+                    info = f"{n} of {e.count}"
+                else:
+                    info = f"{e.count} files"
                 style = attr_sel if idx == self.path_cursor else attr
             else:
                 info = "missing"
@@ -10126,13 +10259,17 @@ class App:
             else:
                 self.draw_string(inner_x, list_top + i, row, inner_w, style)
 
-        hints = "Enter:executables  Esc:close"
-        self.draw_string(
-            x0 + box_w - 2 - len(hints),
+        footer = (
+            f" {len(entries)} of {len(self.path_entries)} dirs "
+            if query
+            else f" {len(entries)} dirs "
+        )
+        self.draw_string(x0 + 2, y0 + box_h - 1, footer, len(footer), attr)
+        self.draw_hints(
+            x0 + box_w - 2,
             y0 + box_h - 1,
-            hints,
-            len(hints),
-            attr,
+            [("Enter", "Executables"), ("Ctrl-W", "Clear"), ("Esc", "Close")],
+            x0 + 2 + len(footer) + 1,
         )
         # Draw executables sub-modal on top if active
         if self.path_exe_mode:
@@ -10152,11 +10289,12 @@ class App:
 
         inner_x = x0 + 2
         inner_w = box_w - 4
-        list_top = y0 + 2
+        list_top = y0 + 4
         list_bottom = y0 + box_h - 2
-        list_visible = list_bottom - list_top
+        list_visible = max(list_bottom - list_top, 1)
+        self._draw_filter_row(inner_x, y0 + 2, inner_w, self.path_exe_filter)
 
-        exes = self.path_exe_list
+        exes = self.current_exe_filtered()
         if self.path_exe_cursor >= len(exes):
             self.path_exe_cursor = max(0, len(exes) - 1)
         if self.path_exe_cursor < self.path_exe_offset:
@@ -10170,7 +10308,7 @@ class App:
             self.draw_string(
                 inner_x,
                 list_top,
-                "(no executables)",
+                "(no matches)" if self.path_exe_list else "(no executables)",
                 inner_w,
                 attr | curses.A_DIM,
             )
@@ -10189,15 +10327,17 @@ class App:
                     style,
                 )
 
-        footer = f" {len(exes)} executables "
-        hints = "Esc:back"
+        footer = (
+            f" {len(exes)} of {len(self.path_exe_list)} executables "
+            if self.path_exe_filter
+            else f" {len(exes)} executables "
+        )
         self.draw_string(x0 + 2, y0 + box_h - 1, footer, len(footer), attr)
-        self.draw_string(
-            x0 + box_w - 2 - len(hints),
+        self.draw_hints(
+            x0 + box_w - 2,
             y0 + box_h - 1,
-            hints,
-            len(hints),
-            attr,
+            [("Ctrl-W", "Clear"), ("Esc", "Back")],
+            x0 + 2 + len(footer) + 1,
         )
 
     def handle_path_key(self, key: int) -> None:
@@ -10206,7 +10346,7 @@ class App:
             return
 
         page = 10
-        entries = self.path_entries
+        entries = self.current_path_filtered()
 
         if key == 27:  # ESC
             self.path_mode = False
@@ -10219,6 +10359,7 @@ class App:
                     self.path_exe_list = list_executables(e.path)
                     self.path_exe_cursor = 0
                     self.path_exe_offset = 0
+                    self.path_exe_filter = []
                     self.path_exe_mode = True
             return
         if key in (curses.KEY_UP, 16):
@@ -10242,10 +10383,13 @@ class App:
         if key == 18:  # Ctrl-R
             self.path_entries = list_path_entries()
             return
+        if edit_filter(self.path_filter, key):
+            self.path_cursor = 0
+            self.path_offset = 0
 
     def _handle_path_exe_key(self, key: int) -> None:
         page = 10
-        exes = self.path_exe_list
+        exes = self.current_exe_filtered()
         if key == 27:  # ESC
             self.path_exe_mode = False
             return
@@ -10269,6 +10413,9 @@ class App:
         if key in (curses.KEY_END, 5):
             self.path_exe_cursor = max(0, len(exes) - 1)
             return
+        if edit_filter(self.path_exe_filter, key):
+            self.path_exe_cursor = 0
+            self.path_exe_offset = 0
 
     # -- Env viewer --
 
@@ -10277,6 +10424,10 @@ class App:
         self.envv_list = list_current_env()
         self.envv_cursor = 0
         self.envv_offset = 0
+        self.envv_filter = []
+
+    def current_env_filtered(self) -> list[tuple[str, str]]:
+        return filter_env(self.envv_list, "".join(self.envv_filter))
 
     def draw_env_modal(self) -> None:
         h, w = self.scr.getmaxyx()
@@ -10293,15 +10444,26 @@ class App:
         inner_x = x0 + 2
         inner_w = box_w - 4
 
-        # Layout: list top ... separator ... full value area (4 lines)
+        # Layout: filter, blank, list ... separator ... full value area
         full_area_h = max(4, box_h // 4)
-        list_top = y0 + 2
+        filter_y = y0 + 2
+        list_top = y0 + 4
         list_bottom = y0 + box_h - 2 - full_area_h - 1
         if list_bottom < list_top + 1:
             list_bottom = list_top + 1
         list_visible = list_bottom - list_top
 
-        entries = self.envv_list
+        self._draw_filter_row(inner_x, filter_y, inner_w, self.envv_filter)
+
+        entries = self.current_env_filtered()
+        if not entries:
+            self.draw_string(
+                inner_x,
+                list_top,
+                "(no matches)" if self.envv_list else "(empty)",
+                inner_w,
+                attr | curses.A_DIM,
+            )
         if self.envv_cursor >= len(entries):
             self.envv_cursor = max(0, len(entries) - 1)
         if self.envv_cursor < 0:
@@ -10356,20 +10518,22 @@ class App:
                     attr | curses.A_DIM,
                 )
 
-        hints = "Esc:close"
-        self.draw_string(
-            x0 + box_w - 2 - len(hints),
-            y0 + box_h - 1,
-            hints,
-            len(hints),
-            attr,
+        footer = (
+            f" {len(entries)} of {len(self.envv_list)} vars "
+            if self.envv_filter
+            else f" {len(entries)} vars "
         )
-        footer = f" {len(entries)} vars "
         self.draw_string(x0 + 2, y0 + box_h - 1, footer, len(footer), attr)
+        self.draw_hints(
+            x0 + box_w - 2,
+            y0 + box_h - 1,
+            [("Ctrl-W", "Clear"), ("Ctrl-R", "Refresh"), ("Esc", "Close")],
+            x0 + 2 + len(footer) + 1,
+        )
 
     def handle_env_key(self, key: int) -> None:
         page = 10
-        entries = self.envv_list
+        entries = self.current_env_filtered()
         if key == 27:  # ESC
             self.envv_mode = False
             return
@@ -10394,6 +10558,9 @@ class App:
         if key == 18:  # Ctrl-R
             self.envv_list = list_current_env()
             return
+        if edit_filter(self.envv_filter, key):
+            self.envv_cursor = 0
+            self.envv_offset = 0
 
     # -- Key handling --
 

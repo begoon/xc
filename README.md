@@ -168,7 +168,7 @@ Press `x` to open the **command** menu (or use the function keys above):
 | `d` | **Delete** (`F8`) -- delete file or tagged files                           |
 | `k` | **Mkdir** (`F7`) -- create a new directory                                 |
 | `t` | **Touch** (`Shift-F4`) -- create an empty file                             |
-| `p` | **Chmod** -- change file permissions                                       |
+| `p` | **Chmod** (`P`) -- change file permissions                                 |
 | `r` | **Rename** (`Shift-F6`) -- rename the selected file                        |
 | `g` | **Chdir** -- type a path to navigate to                                    |
 
@@ -398,8 +398,12 @@ Press `o` to open a modal listing every directory in `$PATH` with the number of 
 
 Press `Enter` on an existing entry to open a second modal showing a scrollable list of the executables in that directory.
 
+Both lists have a **filter** at the top, like the processes and environment views: space-separated words must all match, and a `-word` excludes. In the PATH list a word matches the directory or the names of the executables in it, so `python3` lists every directory that has a `python3`-like program, and the count column shows how many of its executables match (`3 of 42`). `Enter` opens the directory with an empty filter of its own, which matches executable names.
+
 | Key                                   | Action                             |
 | ------------------------------------- | ---------------------------------- |
+| letters / `Backspace`                 | Edit the filter                    |
+| `Ctrl-W`                              | Clear the filter                   |
 | `Up` / `Down`                         | Navigate one entry up / down       |
 | `PgUp` / `PgDn` / `Left` / `Right`    | Navigate one page up / down        |
 | `Home` / `End`                        | Jump to first / last entry         |
@@ -411,8 +415,12 @@ Press `Enter` on an existing entry to open a second modal showing a scrollable l
 
 Press `k` to open a modal listing every variable from the current process environment, sorted by key. Each row is `KEY=value`; long values are middle-truncated with `...` in the list. The full value of the selected variable is displayed below the list.
 
+The **filter** at the top works like the one in the processes view: type space-separated words, and only variables whose `KEY=value` contains all of them (case-insensitive) are listed; a word prefixed with `-` hides variables that contain it. For example `path -brew` lists `PATH`-like variables that do not mention `brew`. The bottom frame shows `N of M vars` while filtering.
+
 | Key                                   | Action                             |
 | ------------------------------------- | ---------------------------------- |
+| letters / `Backspace`                 | Edit the filter                    |
+| `Ctrl-W`                              | Clear the filter                   |
 | `Up` / `Down`                         | Navigate one entry up / down       |
 | `PgUp` / `PgDn` / `Left` / `Right`    | Navigate one page up / down        |
 | `Home` / `End`                        | Jump to first / last entry         |

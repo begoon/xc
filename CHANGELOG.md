@@ -8,6 +8,13 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `P` changes permissions (chmod) straight from the panels.
+- The environment variables view (`k`) has a filter like the processes
+  view: words that must all match `KEY=value`, `-word` to exclude.
+- The PATH viewer (`o`) and its executables list have the same filter. In
+  the PATH list it also matches the programs in each directory, so
+  `python3` shows where every `python3` lives.
+
 - Much more detail in `~/.xc/xc.log`: a session header (version,
   Python, ncurses, terminal), keys and actions, menus, dialogs, directory
   listings with timings, archives and remotes opened and left, transfers
@@ -22,6 +29,15 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Closer to Midnight Commander: the panel path sits on the left of the
+  top border, directories are shown as `/name` (and `/..`) instead of
+  `name/`, column lines end without `┴` at the bottom line and no longer cut into
+  the double border of the active panel, menus have double frames, and the delete and overwrite dialogs
+  and the "copied" message show the file name in quotes on its own line;
+  long paths in message boxes no longer wrap at hyphens.
+- Key hints on the bottom frame of the processes, PATH and environment
+  windows look like the F-key bar: `Enter Executables  Esc Close`, keys in
+  the key color (red in `borland`), labels in the label color.
 - SSH remotes run one Python helper on the server for metadata, symlinks
   and uploads instead of inline snippets; its errors are reported as one
   line instead of a Python traceback.
