@@ -6,6 +6,8 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.63] - 2026-12-22
+
 ### Changed
 
 - `.` shows or hides dot files in the active panel only, and the setting is
