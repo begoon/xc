@@ -149,14 +149,14 @@ Menus that open from a key (`x`, `e`, `b`, `r`, `,`, `H`, `F2`) pop up at the cu
 | `=`                    | Open active directory in other panel         |
 | `w`                    | Swap the panels                              |
 | `,`                    | Sort menu: name, extension, size, time, reverse |
-| `.`                    | Show / hide dot files                        |
+| `.`                    | Show / hide dot files in the active panel    |
 | `f`                    | Filter the panel by a glob (e.g. `*.py`; empty clears) |
 | `F`                    | Clear the panel filter                       |
 | `T`                    | Toggle color theme (`borland` / `classic`)   |
 | `h` / `F1`             | Help                                         |
 | `q` / `F10`            | Quit                                         |
 
-The sort order is per panel; it, the dot file setting and the directory history are saved in `~/.xc/xc.json`. The filter is shown in the panel title in white on red (`[*.py]`), so an active filter is hard to miss, and keeps directories visible; `F` clears it. All keys can be changed in `~/.xc/xc.conf` (see [Configuration](#configuration-xcconf)).
+The sort order and the dot file setting are per panel; they and the directory history are saved in `~/.xc/xc.json`. The filter is shown in the panel title in white on red (`[*.py]`), so an active filter is hard to miss, and keeps directories visible; `F` clears it. All keys can be changed in `~/.xc/xc.conf` (see [Configuration](#configuration-xcconf)).
 
 ### File operations (`x`)
 

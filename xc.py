@@ -226,7 +226,8 @@ class AppState:
     theme: str = ""
     # Per panel sort order: [mode, reverse] (mode in SORT_MODES).
     sort: list[list] = field(default_factory=lambda: [["name", False]] * 2)
-    show_hidden: bool = True
+    # Per panel: dot files shown.
+    show_hidden: list[bool] = field(default_factory=lambda: [True, True])
     # Recently visited local directories, newest first.
     dir_history: list[str] = field(default_factory=list)
 
@@ -258,7 +259,11 @@ def load_state() -> AppState | None:
                 and sort[side][0] in SORT_MODES
             ):
                 st.sort[side] = [sort[side][0], bool(sort[side][1])]
-        st.show_hidden = bool(data.get("show_hidden", True))
+        hidden = data.get("show_hidden", True)
+        if isinstance(hidden, bool):  # older versions: one for both panels
+            hidden = [hidden, hidden]
+        if isinstance(hidden, list) and len(hidden) == 2:
+            st.show_hidden = [bool(v) for v in hidden]
         hist = data.get("dir_history", [])
         if isinstance(hist, list):
             st.dir_history = [d for d in hist if isinstance(d, str)][:50]
@@ -5940,7 +5945,6 @@ class App:
             ),
         ]
 
-        self.show_hidden = True
         self.dir_history: list[str] = []
         for panel in self.panels:
             panel.transfer = self.transfer
@@ -5952,12 +5956,11 @@ class App:
             self.input_history = saved.input_history
             self.cmd_history = saved.cmd_history
             self.dir_history = list(saved.dir_history)
-            self.show_hidden = saved.show_hidden
             if saved.active in (0, 1):
                 self.active = saved.active
             for side, p in enumerate(self.panels):
                 p.sort_mode, p.sort_reverse = saved.sort[side]
-                p.show_hidden = self.show_hidden
+                p.show_hidden = saved.show_hidden[side]
                 p.reload()
                 if saved.panels[side : side + 1] == [p.path]:
                     p.restore_place(saved.cursors[side], saved.offsets[side])
@@ -6669,7 +6672,7 @@ class App:
                         "h",
                         "toggle-hidden",
                         "Show dot files",
-                        checked=self.show_hidden,
+                        checked=p.show_hidden,
                     ),
                     I("c", "toggle-theme", f"Theme: {self.theme}"),
                 ]
@@ -6883,12 +6886,11 @@ class App:
             self._copy_items(names)
 
     def action_toggle_hidden(self) -> None:
-        self.show_hidden = not self.show_hidden
-        for p in self.panels:
-            p.show_hidden = self.show_hidden
-            p.reload()
+        p = self.panels[self.active]
+        p.show_hidden = not p.show_hidden
+        p.reload()
         self.show_info(
-            "dot files shown" if self.show_hidden else "dot files hidden"
+            "dot files shown" if p.show_hidden else "dot files hidden"
         )
 
     def action_sort(self, mode: str) -> None:
@@ -7505,7 +7507,7 @@ class App:
             offsets=[pl[2] for pl in places],
             theme=self.theme,
             sort=[[p.sort_mode, p.sort_reverse] for p in self.panels],
-            show_hidden=self.show_hidden,
+            show_hidden=[p.show_hidden for p in self.panels],
             dir_history=self.dir_history,
         )
         save_state(st)
