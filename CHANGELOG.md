@@ -6,6 +6,8 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.64] - 2026-12-24
+
 ### Added
 
 - `M` (also Options -> Hide Modified) hides or shows the Modified column in
