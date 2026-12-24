@@ -150,13 +150,14 @@ Menus that open from a key (`x`, `e`, `b`, `r`, `,`, `H`, `F2`) pop up at the cu
 | `w`                    | Swap the panels                              |
 | `,`                    | Sort menu: name, extension, size, time, reverse |
 | `.`                    | Show / hide dot files in the active panel    |
+| `M`                    | Show / hide the Modified column in the active panel |
 | `f`                    | Filter the panel by a glob (e.g. `*.py`; empty clears) |
 | `F`                    | Clear the panel filter                       |
 | `T`                    | Toggle color theme (`borland` / `classic`)   |
 | `h` / `F1`             | Help                                         |
 | `q` / `F10`            | Quit                                         |
 
-The sort order and the dot file setting are per panel; they and the directory history are saved in `~/.xc/xc.json`. The filter is shown in the panel title in white on red (`[*.py]`), so an active filter is hard to miss, and keeps directories visible; `F` clears it. All keys can be changed in `~/.xc/xc.conf` (see [Configuration](#configuration-xcconf)).
+The sort order, the dot file setting and the Modified column setting are per panel; they and the directory history are saved in `~/.xc/xc.json`. The filter is shown in the panel title in white on red (`[*.py]`), so an active filter is hard to miss, and keeps directories visible; `F` clears it. All keys can be changed in `~/.xc/xc.conf` (see [Configuration](#configuration-xcconf)).
 
 ### File operations (`x`)
 
@@ -475,7 +476,7 @@ Keys, menus, bookmarks and the editor/viewer are configured in `~/.xc/xc.conf` (
 | `menus`     | Menu name → items. A menu named like a built-in one (`command`, `edit/view`, `file`, `go`, `search`, `tools`, `help`) replaces it; `user` is the `F2` menu. Each item has `key` (one character), `label`, and one of `cmd` (with optional `"pager": true` or `"background": true`), `action`, `menu` (a submenu) or `path` (go to a directory). `{"label": "-"}` is a separator |
 | `bookmarks` | Items for the `b` menu (`key`, `label`, `path`); replaces the default list |
 
-The built-in action names are shown by `F1` and are: `up`, `down`, `page-up`, `page-down`, `half-page-up`, `half-page-down`, `top`, `bottom`, `enter`, `parent`, `switch-panel`, `back`, `dir-history`, `chdir`, `sync-panels`, `swap-panels`, `reload`, `tag`, `tag-all`, `untag-all`, `invert-tags`, `dir-size`, `view`, `edit`, `copy`, `move`, `mkdir`, `delete`, `rename`, `touch`, `chmod`, `copy-path`, `copy-name`, `menu-bar`, `user-menu`, `command-menu`, `edit-menu`, `bookmarks`, `remotes`, `sort-menu`, `quick-search`, `filter`, `clear-filter`, `find-files`, `grep`, `shell`, `pager`, `main-screen`, `processes`, `path-viewer`, `env-viewer`, `edit-config`, `toggle-hidden`, `toggle-theme`, `sort-name`, `sort-ext`, `sort-size`, `sort-time`, `sort-reverse`, `help`, `quit`.
+The built-in action names are shown by `F1` and are: `up`, `down`, `page-up`, `page-down`, `half-page-up`, `half-page-down`, `top`, `bottom`, `enter`, `parent`, `switch-panel`, `back`, `dir-history`, `chdir`, `sync-panels`, `swap-panels`, `reload`, `tag`, `tag-all`, `untag-all`, `invert-tags`, `dir-size`, `view`, `edit`, `copy`, `move`, `mkdir`, `delete`, `rename`, `touch`, `chmod`, `copy-path`, `copy-name`, `menu-bar`, `user-menu`, `command-menu`, `edit-menu`, `bookmarks`, `remotes`, `sort-menu`, `quick-search`, `filter`, `clear-filter`, `find-files`, `grep`, `shell`, `pager`, `main-screen`, `processes`, `path-viewer`, `env-viewer`, `edit-config`, `toggle-hidden`, `toggle-modified`, `toggle-theme`, `sort-name`, `sort-ext`, `sort-size`, `sort-time`, `sort-reverse`, `help`, `quit`.
 
 The help screen (`F1`) lists the keys as they are bound, including yours, and the menus show each item's shortcut, so they stay in sync with your configuration.
 

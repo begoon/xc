@@ -6,6 +6,11 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `M` (also Options -> Hide Modified) hides or shows the Modified column in
+  the active panel; file names get the freed space. Saved per panel.
+
 ## [0.2.63] - 2026-12-22
 
 ### Changed

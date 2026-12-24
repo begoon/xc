@@ -231,8 +231,8 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 
 ### Panel sort, filter, history
 
-- `Panel.sort_mode`/`sort_reverse` (`SORT_MODES`), `show_hidden`, `filter` (fnmatch glob, dirs kept; `f` sets, `F` = `clear-filter`; drawn after the path in the top border as white on red `[glob]` via `CP_DLG_RED`, the path is cut first) applied by `arrange()`; `sort_panel_files()` keeps dirs first. `reload()` keeps cursor name, tags and dir sizes
-- `Panel.chdir(path, select)` unwinds the VFS stack; `_note_chdir` -> `on_chdir` -> `App.note_dir` feeds `dir_history` (`H`) and `prev_dir` (`-`). `AppState` saves `sort`, `show_hidden` (both per panel; a single bool from older versions applies to both), `dir_history`
+- `Panel.sort_mode`/`sort_reverse` (`SORT_MODES`), `show_hidden`, `hide_modified` (`M`, no Modified column: `render_file`/`panel_columns`), `filter` (fnmatch glob, dirs kept; `f` sets, `F` = `clear-filter`; drawn after the path in the top border as white on red `[glob]` via `CP_DLG_RED`, the path is cut first) applied by `arrange()`; `sort_panel_files()` keeps dirs first. `reload()` keeps cursor name, tags and dir sizes
+- `Panel.chdir(path, select)` unwinds the VFS stack; `_note_chdir` -> `on_chdir` -> `App.note_dir` feeds `dir_history` (`H`) and `prev_dir` (`-`). `AppState` saves `sort`, `show_hidden`, `hide_modified` (all per panel; a single `show_hidden` bool from older versions applies to both), `dir_history`
 
 ### Command line
 
@@ -266,7 +266,7 @@ uv run xc.py
 
 ## State
 
-App state saved to `~/.xc/xc.json` (panel paths, cursor file names and offsets, active panel, input/command history, per-panel sort and dot files, directory history). `Panel.saved_place()` returns the local dir (the bottom of the VFS stack when inside one) plus the file under the cursor; `App.__init__` calls `restore_place()` only when the panel opened at the saved path.
+App state saved to `~/.xc/xc.json` (panel paths, cursor file names and offsets, active panel, input/command history, per-panel sort, dot files and Modified column, directory history). `Panel.saved_place()` returns the local dir (the bottom of the VFS stack when inside one) plus the file under the cursor; `App.__init__` calls `restore_place()` only when the panel opened at the saved path.
 Logs at `~/.xc/xc.log` (truncated to the last 10 MB at start).
 
 ### Logging

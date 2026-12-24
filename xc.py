@@ -228,6 +228,8 @@ class AppState:
     sort: list[list] = field(default_factory=lambda: [["name", False]] * 2)
     # Per panel: dot files shown.
     show_hidden: list[bool] = field(default_factory=lambda: [True, True])
+    # Per panel: Modified column hidden.
+    hide_modified: list[bool] = field(default_factory=lambda: [False, False])
     # Recently visited local directories, newest first.
     dir_history: list[str] = field(default_factory=list)
 
@@ -264,6 +266,9 @@ def load_state() -> AppState | None:
             hidden = [hidden, hidden]
         if isinstance(hidden, list) and len(hidden) == 2:
             st.show_hidden = [bool(v) for v in hidden]
+        no_time = data.get("hide_modified")
+        if isinstance(no_time, list) and len(no_time) == 2:
+            st.hide_modified = [bool(v) for v in no_time]
         hist = data.get("dir_history", [])
         if isinstance(hist, list):
             st.dir_history = [d for d in hist if isinstance(d, str)][:50]
@@ -294,6 +299,7 @@ def save_state(st: AppState) -> None:
                     "theme": st.theme,
                     "sort": st.sort,
                     "show_hidden": st.show_hidden,
+                    "hide_modified": st.hide_modified,
                     "dir_history": st.dir_history,
                 },
                 indent=2,
@@ -437,14 +443,18 @@ def quote_name(name: str, width: int = 60) -> str:
     return '"' + shorten_name(name, width) + '"'
 
 
-def render_file(f: VFile, width: int, dir_size: int = -1) -> str:
-    if f.mod_time:
+def render_file(
+    f: VFile, width: int, dir_size: int = -1, hide_modified: bool = False
+) -> str:
+    if hide_modified:
+        date_str = ""
+    elif f.mod_time:
         dt = datetime.fromtimestamp(f.mod_time)
         date_str = dt.strftime("%y-%m-%d %H:%M")
     else:
         date_str = "             "
     size_width = 6
-    name_ext_width = width - 23
+    name_ext_width = width - (8 if hide_modified else 23)
     if name_ext_width < 1:
         name_ext_width = 1
 
@@ -471,7 +481,8 @@ def render_file(f: VFile, width: int, dir_size: int = -1) -> str:
         elif f.executable:
             prefix = "*"
 
-    return prefix + name_ext + " " + size_str + " " + date_str
+    row = prefix + name_ext + " " + size_str
+    return row if hide_modified else row + " " + date_str
 
 
 def render_grep_result(f: VFile, width: int) -> str:
@@ -4522,6 +4533,7 @@ class Panel:
         self.sort_mode = "name"
         self.sort_reverse = False
         self.show_hidden = True
+        self.hide_modified = False  # no Modified column
         self.filter = ""  # glob; files that do not match are hidden
         self.prev_dir = ""  # previous local directory, for "-"
         self.on_chdir: Callable[[str], None] | None = None
@@ -5961,6 +5973,7 @@ class App:
             for side, p in enumerate(self.panels):
                 p.sort_mode, p.sort_reverse = saved.sort[side]
                 p.show_hidden = saved.show_hidden[side]
+                p.hide_modified = saved.hide_modified[side]
                 p.reload()
                 if saved.panels[side : side + 1] == [p.path]:
                     p.restore_place(saved.cursors[side], saved.offsets[side])
@@ -6289,6 +6302,13 @@ class App:
                 "Options",
                 self.action_toggle_hidden,
                 (".",),
+            ),
+            B(
+                "toggle-modified",
+                "show/hide the Modified column",
+                "Options",
+                self.action_toggle_modified,
+                ("M",),
             ),
             B(
                 "toggle-theme",
@@ -6674,6 +6694,12 @@ class App:
                         "Show dot files",
                         checked=p.show_hidden,
                     ),
+                    I(
+                        "m",
+                        "toggle-modified",
+                        "Hide Modified",
+                        checked=p.hide_modified,
+                    ),
                     I("c", "toggle-theme", f"Theme: {self.theme}"),
                 ]
             return items
@@ -6892,6 +6918,10 @@ class App:
         self.show_info(
             "dot files shown" if p.show_hidden else "dot files hidden"
         )
+
+    def action_toggle_modified(self) -> None:
+        p = self.panels[self.active]
+        p.hide_modified = not p.hide_modified
 
     def action_sort(self, mode: str) -> None:
         p = self.panels[self.active]
@@ -7508,6 +7538,7 @@ class App:
             theme=self.theme,
             sort=[[p.sort_mode, p.sort_reverse] for p in self.panels],
             show_hidden=[p.show_hidden for p in self.panels],
+            hide_modified=[p.hide_modified for p in self.panels],
             dir_history=self.dir_history,
         )
         save_state(st)
@@ -8960,8 +8991,12 @@ class App:
 
     def panel_columns(self, p: Panel, inner_w: int) -> list[int]:
         """Column separator offsets inside a panel (see render_file)."""
-        if isinstance(p.fs, GrepFS) or inner_w < 32:
+        if isinstance(p.fs, GrepFS) or inner_w < (
+            17 if p.hide_modified else 32
+        ):
             return []
+        if p.hide_modified:
+            return [inner_w - 7]
         c1 = 1 + (inner_w - 23)
         return [c1, c1 + 7]
 
@@ -9051,12 +9086,15 @@ class App:
                     cols[0] + 1,
                     6,
                 ),
-                (
-                    "Modified" + (arrow if p.sort_mode == "time" else ""),
-                    cols[1] + 1,
-                    inner_w - cols[1] - 1,
-                ),
             ]
+            if not p.hide_modified:
+                heads.append(
+                    (
+                        "Modified" + (arrow if p.sort_mode == "time" else ""),
+                        cols[1] + 1,
+                        inner_w - cols[1] - 1,
+                    )
+                )
             for text, cx, cw in heads:
                 hx = x + 1 + cx + max((cw - len(text)) // 2, 0)
                 self.safe_addstr(hy, hx, text[:cw], attr_header)
@@ -9077,7 +9115,9 @@ class App:
             if isinstance(p.fs, GrepFS) and f.name != "..":
                 line = render_grep_result(f, inner_w)
             else:
-                line = render_file(f, inner_w, p.dir_sizes.get(f.name, -1))
+                line = render_file(
+                    f, inner_w, p.dir_sizes.get(f.name, -1), p.hide_modified
+                )
             tagged = p.tagged.get(f.name, False)
             if tagged and line:
                 line = "+" + line[1:]
