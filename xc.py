@@ -5528,6 +5528,55 @@ DEFAULT_CONF = """{
 """
 
 
+_GITHUB_REMOTE = re.compile(
+    r"""(?:
+        (?:https?|git)://(?:[^@/]*@)?(?:www\.)?github\.com(?::\d+)?/
+        | ssh://(?:[^@/]*@)?(?:ssh\.)?github\.com(?::\d+)?/
+        | (?:[^@/:]+@)?(?:ssh\.)?github\.com:/?
+    )
+    (?P<owner>[\w-]+)/(?P<repo>[\w.-]+?)(?:\.git)?/?""",
+    re.VERBOSE | re.IGNORECASE | re.ASCII,
+)
+
+
+def github_url(remote: str) -> str:
+    """Web page of a GitHub remote given as an HTTPS, SSH or git URL or as
+    git@github.com:owner/repo; "" for anything else. Credentials in the
+    remote are dropped."""
+    m = _GITHUB_REMOTE.fullmatch(remote.strip())
+    if not m or m["repo"] in (".", ".."):
+        return ""
+    return f"https://github.com/{m['owner']}/{m['repo']}"
+
+
+def git_remotes(path: str) -> dict[str, str]:
+    """Fetch URLs of the git repository containing path, by remote name."""
+    try:
+        r = subprocess.run(
+            ["git", "-C", path, "remote", "-v"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+        )
+    except FileNotFoundError:
+        raise OSError("git is not installed") from None
+    except subprocess.TimeoutExpired:
+        raise OSError("git did not answer") from None
+    if r.returncode != 0:
+        if "not a git repository" in r.stderr:
+            raise OSError(f'not a git repository:\n"{path}"')
+        raise OSError(r.stderr.strip() or "git remote failed")
+    remotes: dict[str, str] = {}
+    for line in r.stdout.splitlines():
+        name, _, rest = line.partition("\t")
+        url, _, kind = rest.partition(" (")
+        if kind.startswith("fetch"):
+            remotes[name] = url
+    return remotes
+
+
 def is_interactive_cmd(cmd: str) -> bool:
     parts = cmd.split()
     if not parts:
@@ -6583,6 +6632,13 @@ class App:
                 ("k",),
             ),
             B(
+                "open-github",
+                "open repository on GitHub",
+                "Tools",
+                self.action_open_github,
+                ("R",),
+            ),
+            B(
                 "edit-config",
                 "edit ~/.xc/xc.conf",
                 "Tools",
@@ -6951,6 +7007,7 @@ class App:
                 I("o", "path-viewer"),
                 I("k", "env-viewer"),
                 I("i", "dir-size"),
+                I("r", "open-github"),
                 sep(),
                 I("m", "main-screen"),
                 I("c", "edit-config"),
@@ -8848,6 +8905,48 @@ class App:
         for p in self.panels:
             p.leave_session(key)
         self.show_info(msg)
+
+    def action_open_github(self) -> None:
+        """Open the GitHub page of the repository the active panel is in;
+        asks which remote when they lead to different pages."""
+        path = self.panels[self.active].local_dir()
+        try:
+            remotes = git_remotes(path)
+        except OSError as e:
+            self.set_error(str(e))
+            return
+        pages = {n: github_url(url) for n, url in remotes.items()}
+        pages = {n: page for n, page in pages.items() if page}
+        if not pages:
+            self.show_info(
+                "no GitHub remote in this repository"
+                if remotes
+                else "this repository has no remotes"
+            )
+            return
+        if len(set(pages.values())) == 1:
+            self.open_page(next(iter(pages.values())))
+            return
+        keys = "123456789abcdefghijklmnopqrstuvwxyz"
+        names = sorted(pages, key=lambda n: (n != "origin", n))[: len(keys)]
+        width = max(map(text_width, names))
+        self.add_menu(
+            "github",
+            [
+                MenuItem(
+                    keys[i],
+                    f"{pad_or_truncate(n, width)}  "
+                    + pages[n].removeprefix("https://github.com/"),
+                    lambda page=pages[n]: self.open_page(page),
+                )
+                for i, n in enumerate(names)
+            ],
+        )
+        self.menu_selector("github")
+
+    def open_page(self, url: str) -> None:
+        log.info("open %s", url)
+        _open_browser(url)
 
     def action_remotes(self) -> None:
         remotes_dir = os.path.join(os.path.expanduser("~"), ".xc", "remotes")

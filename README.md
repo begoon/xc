@@ -157,6 +157,7 @@ Menus that open from a key (`x`, `e`, `b`, `r`, `,`, `H`, `F2`) pop up at the cu
 | `M`                    | Show / hide the Modified column in the active panel |
 | `f`                    | Filter the panel by a glob (e.g. `*.py`; empty clears) |
 | `F`                    | Clear the panel filter                       |
+| `R`                    | Open the repository on GitHub in the browser |
 | `T`                    | Toggle color theme (`borland` / `classic`)   |
 | `h` / `F1`             | Help                                         |
 | `q` / `F10`            | Quit                                         |
@@ -420,6 +421,10 @@ The layout is:
 | `Esc`                              | Close the modal                                    |
 
 Listening ports are gathered via `lsof -iTCP -sTCP:LISTEN -iUDP`. On machines where `lsof` is restricted or not installed, the ports column will simply be empty.
+
+### Open on GitHub (`R`)
+
+Press `R` (or `Tools` → `Open repository on GitHub`) in a git repository, or in any directory below its root, to open its GitHub page in the browser. HTTPS and SSH remotes (`https://github.com/owner/repo.git`, `git@github.com:owner/repo.git`, `ssh://...`) are supported. If the remotes lead to different GitHub repositories, for example `origin` and `upstream`, a menu asks which one to open. Remotes on other hosts are ignored. Requires `git`.
 
 ### PATH viewer (`o`)
 

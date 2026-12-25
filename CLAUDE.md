@@ -210,6 +210,10 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 - List rows render as `KEY=value` middle-truncated via `shorten_middle()`; below the list the full value wraps across a fixed-height area. An overflow indicator (`... +N chars`) appears on the last line if the value is longer than the full-value area.
 - Bound to `k` (action `env-viewer`).
 
+### Open on GitHub (`R`)
+
+- `App.action_open_github`: `git_remotes()` (`git remote -v` in `Panel.local_dir()`, fetch URLs) -> `github_url()` (HTTPS/SSH/scp-like/git URLs of github.com to `https://github.com/owner/repo`, never passes the raw remote to the browser); different pages open the `github` menu, `origin` first. Tests: `tests/test_github.py`
+
 ### Keys, actions and xc.conf
 
 - Clipboard: `Y` = `copy-path` (full paths), `y` = `copy-name` (names); both use `_clip_names()` (tagged, else the cursor file, never `..`) and `_copy_items()` (`copy_to_clipboard`, several items space-separated, `quote_if_needed` (double quotes when a name has a space); the info box lists them quoted one per line)

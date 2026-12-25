@@ -6,6 +6,12 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `R` (also Tools -> Open repository on GitHub) opens the GitHub page of the
+  repository in the active panel. HTTPS and SSH remotes are supported; if they
+  lead to different repositories, a menu asks which one to open.
+
 ## [0.2.66] - 2026-12-25
 
 ### Added
