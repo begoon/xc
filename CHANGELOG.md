@@ -6,6 +6,8 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.67] - 2026-12-25
+
 ### Added
 
 - `R` (also Tools -> Open repository on GitHub) opens the GitHub page of the
