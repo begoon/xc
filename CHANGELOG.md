@@ -6,6 +6,8 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.66] - 2026-12-25
+
 ### Added
 
 - `~/work` is one of the default bookmarks (`b`, then `k`) when it exists.
