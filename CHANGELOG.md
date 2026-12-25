@@ -6,6 +6,8 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.65] - 2026-12-25
+
 ### Added
 
 - File viewer: `v` (also File -> Preview in the other panel) shows the file
