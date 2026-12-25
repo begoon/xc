@@ -6,6 +6,16 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `~/work` is one of the default bookmarks (`b`, then `k`) when it exists.
+
+### Changed
+
+- The default bookmarks no longer include a personal directory.
+- The help window is one line shorter at the top and at the bottom, the same
+  height as the PATH window.
+
 ## [0.2.65] - 2026-12-25
 
 ### Added

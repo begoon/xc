@@ -6748,7 +6748,7 @@ class App:
             ("w", "downloads", home / "Downloads"),
             ("o", "documents", home / "Documents"),
             ("g", "github", home / "github"),
-            ("i", "iproov", home / "iproov"),
+            ("k", "work", home / "work"),
             ("b", "dropbox", home / "Dropbox"),
             ("t", "temp", Path(tempfile.gettempdir())),
             ("/", "root", Path("/")),
@@ -10051,7 +10051,8 @@ class App:
             cols[-1].extend(block)
         rows = max(len(c) for c in cols)
         box_w = min(col_w * len(cols) + 4, w)
-        box_h = min(rows + 2, h - 2)
+        # At most as high as the PATH window.
+        box_h = min(rows + 2, max(h - 4, 3))
         view = box_h - 2
         self.help_offset = min(self.help_offset, max(rows - view, 0))
         x0 = (w - box_w) // 2

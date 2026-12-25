@@ -257,7 +257,7 @@ Remote downloads and uploads are streamed in chunks, so large files work over SS
 
 ### Bookmarks (`b`)
 
-Press `b` to open the **bookmark** menu for quick jumps to common directories: home, desktop, downloads, documents, `~/github`, `~/iproov`, Dropbox, the temp directory and `/` (only those that exist). Define your own list with `bookmarks` in `~/.xc/xc.conf`. `H` shows the recently visited directories and `-` goes back to the previous one.
+Press `b` to open the **bookmark** menu for quick jumps to common directories: home, desktop, downloads, documents, `~/github`, `~/work`, Dropbox, the temp directory and `/` (only those that exist). Define your own list with `bookmarks` in `~/.xc/xc.conf`. `H` shows the recently visited directories and `-` goes back to the previous one.
 
 ### Remotes (`r`)
 
