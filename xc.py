@@ -16,11 +16,14 @@
 from __future__ import annotations
 
 import base64
+import bisect
 import bz2
+import codecs
 import contextlib
 import curses
 import errno
 import fnmatch
+import grp
 import gzip
 import inspect
 import io
@@ -28,6 +31,7 @@ import json
 import logging
 import lzma
 import os
+import pwd
 import re
 import select
 import shlex
@@ -48,7 +52,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -4496,6 +4500,282 @@ class GrepFS(VFS):
 # ---------------------------------------------------------------------------
 
 
+PREVIEW_LIMIT = 1 << 20  # bytes of a file loaded into a preview
+PREVIEW_FOLLOW_LIMIT = 8 << 20  # larger non-local files load only on request
+PREVIEW_FOLLOW_DELAY = 300  # ms the cursor rests before a non-local read
+PREVIEW_SAMPLE = 8192  # bytes checked to choose text or hex
+
+# Characters that would break the screen: C0/C1 controls (curses rejects NUL)
+# and the Unicode line separators and bidi controls.
+_PREVIEW_CHARS = {
+    c: "."
+    for r in (
+        range(0, 32),
+        range(127, 160),
+        range(0x2028, 0x202F),
+        range(0x2066, 0x206A),
+    )
+    for c in r
+}
+_HEX_CHARS = bytes(c if 32 <= c < 127 else 0x2E for c in range(256))
+
+
+def looks_binary(data: bytes) -> bool:
+    """Guess from the first block: NUL bytes, invalid UTF-8 or many control
+    characters mean binary. UTF-8 and UTF-16 (with a BOM) are text."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return False
+    sample = data[:PREVIEW_SAMPLE]
+    if b"\0" in sample:
+        return True
+    try:
+        # A character cut by the end of the sample is not an error.
+        codecs.getincrementaldecoder("utf-8")().decode(
+            sample, final=len(data) <= PREVIEW_SAMPLE
+        )
+    except UnicodeDecodeError:
+        return True
+    # Tab, LF, FF, CR and ESC (colored logs) are normal in text.
+    odd = sum(c < 32 and c not in b"\t\n\f\r\x1b" for c in sample)
+    return odd * 20 > len(sample)
+
+
+def sniff_file(local: str, data: bytes, *options: str) -> str:
+    """Output of the Unix file(1) program for a local path or, when local
+    is empty, for the start of a file given as data."""
+    cmd = ["file", "-b", *options, *(["-L", local] if local else ["-"])]
+    try:
+        r = subprocess.run(
+            cmd,
+            input=b"" if local else data,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=10,
+        )
+    except FileNotFoundError:
+        return "the file program is not installed"
+    except (OSError, subprocess.SubprocessError) as e:
+        log.warning("file failed for %r: %s", local, e)
+        return f"file failed: {e}"
+    out = r.stdout.decode("utf-8", "replace")
+    # Universal binaries: every line repeats the path.
+    return (out.replace(local + " ", "") if local else out).strip()
+
+
+def file_info(v: Preview) -> str:
+    """Text of the information page of a preview."""
+    f = v.file
+    local = ""
+    if isinstance(v.fs, LocalFS):
+        local = v.path
+    elif isinstance(v.fs, GrepFS):
+        local = v.fs.local_path(v.path)
+    items = [("Name", v.title), ("Path", local or v.path)]
+    if not local:
+        items.append(("Source", fs_name(v.fs)))
+    size, mode, mtime = f.size, f.mode, f.mod_time
+    link = f.link_target
+    owner = ""
+    if local:
+        try:
+            if os.path.islink(local):
+                link = os.readlink(local)
+            st = os.stat(local) if os.path.exists(local) else os.lstat(local)
+        except OSError as e:
+            return "\n".join([f"Path: {local}", "", error_text(e)])
+        size, mode, mtime = st.st_size, st.st_mode, st.st_mtime
+        user, group = str(st.st_uid), str(st.st_gid)
+        with contextlib.suppress(KeyError):
+            user = pwd.getpwuid(st.st_uid).pw_name
+        with contextlib.suppress(KeyError):
+            group = grp.getgrgid(st.st_gid).gr_name
+        owner = f"{user}:{group}"
+    if link:
+        items.append(("Link to", link))
+    exact = f"{size:,} bytes"
+    if size >= 1024:
+        exact += f" ({format_size(size)})"
+    items.append(("Size", exact))
+    if mtime:
+        when = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+        items.append(("Modified", when))
+    if mode is not None:
+        text = f"{stat.S_IMODE(mode):04o}"
+        if stat.S_IFMT(mode):
+            text = f"{stat.filemode(mode)} ({text})"
+        items.append(("Mode", text))
+    if owner:
+        items.append(("Owner", owner))
+    if not local and v.note:  # nothing was read
+        kind = "directory" if f.is_dir() else "unknown, the file is not loaded"
+        return "\n".join(
+            f"{k + ':':<10}{t}" for k, t in items + [("Type", kind)]
+        )
+    mime = sniff_file(local, v.data, "--mime").partition("\n")[0]
+    items.append(("MIME", mime))
+    lines = [f"{k + ':':<10}{t}" for k, t in items]
+    return "\n".join(lines + ["", "Type:", sniff_file(local, v.data)])
+
+
+def wrap_cells(line: str, width: int) -> list[str]:
+    """Cut a line into pieces of at most width terminal cells."""
+    if line.isascii():
+        return [line[i : i + width] for i in range(0, max(len(line), 1), width)]
+    out: list[str] = []
+    start = used = 0
+    for i, ch in enumerate(line):
+        w = char_width(ch)
+        if used + w > width and i > start:
+            out.append(line[start:i])
+            start, used = i, 0
+        used += w
+    out.append(line[start:])
+    return out
+
+
+def skip_cells(line: str, count: int) -> str:
+    """The line without its first count terminal cells; a wide character
+    cut in half becomes a space."""
+    if line.isascii():
+        return line[count:]
+    used = 0
+    for i, ch in enumerate(line):
+        w = char_width(ch)
+        if used >= count and w:
+            return " " * (used - count) + line[i:]
+        used += w
+    return " " * max(used - count, 0)
+
+
+class Preview:
+    """A file shown in a panel instead of its file list, as text or hex."""
+
+    def __init__(
+        self, fs: VFS, path: str, title: str, data: bytes, truncated: bool
+    ) -> None:
+        self.fs = fs
+        self.path = path
+        self.title = title
+        self.data = data
+        self.truncated = truncated  # only the start of the file is loaded
+        self.hex = looks_binary(data)
+        self.note = False  # data is a message, not the file
+        self.file = VFile(name=title)
+        self.info: Preview | None = None  # information page shown instead
+        self.unloaded = False  # the note is about a file not read yet
+        self.full = False  # over both panels while its panel is active
+        self.wrap = True  # wrap long text lines, or scroll sideways
+        self.left = 0  # first column on screen when not wrapped
+        self.top = 0  # first row on screen
+        self.rows = 1  # rows on screen, set when drawn
+        self._text: list[str] | None = None
+        # (hex, wrap, width) that the fields below were made for
+        self._layout: tuple[bool, bool, int] | None = None
+        self._total = 0  # rows in _layout
+        self._lines: list[str] = []  # text rows
+        self._line_of: Sequence[int] = []  # row -> line of the text
+        self._widest = 0  # cells in the longest line, when not wrapped
+
+    def shows(self, p: Panel, f: VFile) -> bool:
+        return self.fs is p.fs and self.path == p.preview_path(f)
+
+    def text_lines(self) -> list[str]:
+        if self._text is None:
+            utf16 = self.data.startswith((b"\xff\xfe", b"\xfe\xff"))
+            decoder = codecs.getincrementaldecoder(
+                "utf-16" if utf16 else "utf-8-sig"
+            )("replace")
+            # The limit may cut the last character: drop it then.
+            text = decoder.decode(self.data, final=not self.truncated)
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+            self._text = [
+                line.expandtabs(8).translate(_PREVIEW_CHARS)
+                for line in text.removesuffix("\n").split("\n")
+            ]
+        return self._text
+
+    @staticmethod
+    def hex_columns(width: int) -> tuple[int, int]:
+        """(bytes per row, offset digits) that fit in width cells. A row is
+        "offset xx xx ... chars"; 5 digits cover PREVIEW_LIMIT."""
+        n = 32
+        while n > 1 and 5 + 1 + 4 * n > width:
+            n //= 2
+        return n, max(5, min(8, width - 1 - 4 * n))
+
+    def count(self, width: int) -> int:
+        """Rows at this width. When the mode, the wrapping or the width
+        changed, keeps the first line shown, or the relative position
+        between text and hex."""
+        layout = (self.hex, self.wrap, width)
+        if layout == self._layout:
+            return self._total
+        old, old_total, old_lines = self._layout, self._total, self._line_of
+        if self.hex:
+            n = self.hex_columns(width)[0]
+            self._total = max((len(self.data) + n - 1) // n, 1)
+        else:
+            text = self.text_lines()
+            if self.wrap:
+                self._lines, self._line_of = [], []
+                for i, line in enumerate(text):
+                    parts = wrap_cells(line, width)
+                    self._lines += parts
+                    self._line_of += [i] * len(parts)
+            else:
+                self._lines, self._line_of = text, range(len(text))
+                self._widest = max(map(text_width, text))
+            self._total = len(self._lines)
+        self._layout = layout
+        if old and self.top:
+            if old[0] or self.hex:
+                self.top = round(self.top * self._total / max(old_total, 1))
+            else:
+                line = old_lines[min(self.top, old_total - 1)]
+                self.top = bisect.bisect_left(self._line_of, line)
+        return self._total
+
+    def row(self, i: int, width: int) -> str:
+        if not self.hex:
+            line = self._lines[i]
+            return line if self.wrap else skip_cells(line, self.left)
+        n, digits = self.hex_columns(width)
+        chunk = self.data[i * n : (i + 1) * n]
+        if not chunk:
+            return ""
+        chars = chunk.translate(_HEX_CHARS).decode("ascii")
+        return f"{i * n:0{digits}x} {chunk.hex(' '):<{n * 3}}{chars}"
+
+    def scrolls_sideways(self) -> bool:
+        return not (self.hex or self.wrap)
+
+    def clamp_left(self, width: int) -> None:
+        """Limit the sideways scroll to the end of the longest line."""
+        if self.scrolls_sideways():
+            self.left = max(min(self.left, self._widest - width), 0)
+
+    def scroll_to(self, top: int) -> None:
+        self.top = max(top, 0)  # the end is clamped when drawn
+
+    def toggle_mode(self) -> None:
+        self.info = None
+        if not self.note:
+            self.hex = not self.hex
+
+    def toggle_info(self) -> None:
+        """Show or leave the information page; it scrolls on its own, so
+        the position in the file is kept."""
+        if self.info:
+            self.info = None
+            return
+        page = Preview(
+            self.fs, self.path, self.title, file_info(self).encode(), False
+        )
+        page.hex = False
+        page.note = True
+        self.info = page
+
+
 @dataclass
 class VFSEntry:
     fs: VFS
@@ -4535,6 +4815,7 @@ class Panel:
         self.show_hidden = True
         self.hide_modified = False  # no Modified column
         self.filter = ""  # glob; files that do not match are hidden
+        self.preview: Preview | None = None  # shown instead of the files
         self.prev_dir = ""  # previous local directory, for "-"
         self.on_chdir: Callable[[str], None] | None = None
         self._local_path: str | None = None
@@ -4953,6 +5234,9 @@ class Panel:
         if self.path:
             return self.path + "/" + name
         return name
+
+    def preview_path(self, f: VFile) -> str:
+        return self.disk_path(f.name) or self.vfs_path(f.name)
 
     def display_path(self) -> str:
         if not self.stack:
@@ -5812,6 +6096,7 @@ class App:
     # __new__ and set only what they need).
     op_title = ""
     progress_info: ProgressInfo | None = None
+    preview_wrap = True  # wrap long lines in previews, for this session
 
     def __init__(
         self,
@@ -6133,6 +6418,13 @@ class App:
                 ("i",),
             ),
             B("view", "view", files, self.action_view, ("F3",), "View"),
+            B(
+                "preview",
+                "preview in the other panel",
+                files,
+                self.action_preview,
+                ("v",),
+            ),
             B("edit", "edit", files, self.action_edit, ("F4",), "Edit"),
             B("copy", "copy", files, self.action_copy, ("F5",), "Copy"),
             B("move", "move", files, self.action_move, ("F6",), "Move"),
@@ -6599,6 +6891,7 @@ class App:
             "file",
             [
                 I("v", "view"),
+                I("o", "preview"),
                 I("e", "edit"),
                 I("c", "copy"),
                 I("m", "move"),
@@ -6856,6 +7149,108 @@ class App:
             p.enter()
             return
         self.action_run(self.viewer_cmd(), fire_and_forget=True)
+
+    def action_preview(self) -> None:
+        """Preview the file under the cursor in the other panel, where it
+        then follows the cursor; the same key closes it."""
+        p = self.panels[self.active]
+        other = self.panels[1 - self.active]
+        f = p.selected_file()
+        if not f:
+            return
+        shown = other.preview
+        if shown and not shown.unloaded and shown.shows(p, f):
+            other.preview = None
+            return
+        other.preview = self.load_preview(p, f)
+
+    def stale_preview(self) -> bool:
+        """True when the other panel's preview shows a different file than
+        the one under the cursor (and nothing modal is open)."""
+        p = self.panels[self.active]
+        shown = self.panels[1 - self.active].preview
+        f = p.selected_file()
+        if not shown or p.preview or not f or shown.shows(p, f):
+            return False
+        return not (
+            self.dlg_active
+            or self.menu_active
+            or self.cmd_mode
+            or self.help_mode
+            or self.proc_mode
+            or self.path_mode
+            or self.envv_mode
+        )
+
+    def follow_preview(self) -> None:
+        """Load the file under the cursor into the open preview."""
+        p = self.panels[self.active]
+        f = p.selected_file()
+        if f:
+            self.panels[1 - self.active].preview = self.load_preview(
+                p, f, follow=True
+            )
+
+    def load_preview(self, p: Panel, f: VFile, follow: bool = False) -> Preview:
+        """Read a file for a preview. Directories, errors and large remote
+        files (when following the cursor) give a preview with a note."""
+        path = p.preview_path(f)
+
+        def note(text: str, unloaded: bool = False) -> Preview:
+            v = Preview(p.fs, path, f.name, text.encode(), False)
+            v.hex = False
+            v.note = True
+            v.unloaded = unloaded
+            v.file = f
+            return v
+
+        if f.is_dir() or p.is_dir_link(f):
+            return note("Directory")
+        local = isinstance(p.fs, (LocalFS, GrepFS))
+        if follow and not local and f.size > PREVIEW_FOLLOW_LIMIT:
+            keys = self.keys_for("preview")
+            how = f": press {keys[0]} to load it" if keys else ""
+            return note(f"Large file ({format_size(f.size)}){how}", True)
+        try:
+            data = self._read_preview(p, f, path)
+        except OpCancelled:
+            return note("Cancelled", True)
+        except Exception as e:
+            log.warning("preview %s %r failed", fs_name(p.fs), path, exc_info=e)
+            return note(error_text(e))
+        v = Preview(
+            p.fs, path, f.name, data[:PREVIEW_LIMIT], len(data) > PREVIEW_LIMIT
+        )
+        v.file = f
+        v.wrap = self.preview_wrap
+        log.debug(
+            "preview %s %r: %d bytes, %s",
+            fs_name(p.fs),
+            path,
+            len(data),
+            "hex" if v.hex else "text",
+        )
+        return v
+
+    def _read_preview(self, p: Panel, f: VFile, path: str) -> bytes:
+        """The start of a file, one byte over PREVIEW_LIMIT if longer."""
+        local = path if isinstance(p.fs, LocalFS) else ""
+        if isinstance(p.fs, GrepFS):
+            local = p.fs.local_path(path)
+        if local:
+            # Opening a FIFO or a device could block.
+            if not stat.S_ISREG(os.stat(local).st_mode):
+                raise OSError(f'not a regular file:\n"{f.name}"')
+            with open(local, "rb") as inp:
+                return inp.read(PREVIEW_LIMIT + 1)
+        try:
+            with (
+                self.transfer("Reading", f.name, f.size, delay_box=True),
+                p.fs.read_file(path) as inp,
+            ):
+                return ProgressReader(inp).read(PREVIEW_LIMIT + 1)
+        finally:
+            self.end_transfer()
 
     def action_edit(self) -> None:
         f = self.panels[self.active].selected_file()
@@ -7429,7 +7824,9 @@ class App:
         return self.poll_cancel()
 
     @contextlib.contextmanager
-    def transfer(self, verb: str, name: str, total: int = 0):
+    def transfer(
+        self, verb: str, name: str, total: int = 0, delay_box: bool = False
+    ):
         """Show a progress box for one file transfer while the body runs.
 
         Streams wrapped in ProgressReader/ProgressWriter report positions;
@@ -7442,7 +7839,8 @@ class App:
             total=max(total, 0),
         )
         start = time.monotonic()
-        last = [0.0]
+        # delay_box: no box (and no key polling) for a short transfer
+        last = [start if delay_box else 0.0]
 
         def hook(pos: int | None) -> None:
             nonlocal start
@@ -8437,6 +8835,7 @@ class App:
         while dst.stack:
             dst.fs.release()
             dst.fs = dst.stack.pop().fs
+        dst.preview = None
         dst.path = src.path
         dst.cursor = 0
         dst.offset = 0
@@ -8833,7 +9232,11 @@ class App:
         panel_h = max(h - 3, 3)
 
         self.draw_menu_bar(w)
-        for side in (0, 1):
+        current = self.panels[self.active]
+        full = current.preview is not None and current.preview.full
+        if full:
+            self.draw_panel(0, 1, w, panel_h, current, True)
+        for side in () if full else (0, 1):
             x = 0 if side == 0 else panel_w
             pw = panel_w if side == 0 else w - panel_w
             self.draw_panel(
@@ -8905,6 +9308,11 @@ class App:
         items = []
         for n in range(1, 11):
             target = self.key_specs.get(f"F{n}", "")
+            if (
+                self.panels[self.active].preview
+                and target not in self.PREVIEW_ACTIONS
+            ):
+                target = ""
             if target in self.actions:
                 b = self.actions[target]
                 label = b.short or b.label.split()[0].capitalize()
@@ -8945,7 +9353,8 @@ class App:
         line), or mc-style numbered slots when the line is too narrow."""
         attr_num = curses.color_pair(CP_KEYNUM)
         attr_label = curses.color_pair(CP_KEYLABEL)
-        items = self.key_bar_items()
+        # Keys without an action are left out.
+        items = [(n, label) for n, label in self.key_bar_items() if label]
         self.draw_string(0, y, "", w, attr_label)
         wide = sum(len(f" F{n} {label} ") for n, label in items)
         if wide <= w:
@@ -8956,7 +9365,7 @@ class App:
                 self.safe_addstr(y, x, f" {label} ", attr_label)
                 x += len(label) + 2
             return
-        slot = max(w // len(items), 3)
+        slot = max(w // max(len(items), 1), 3)
         for i, (n, label) in enumerate(items):
             x = i * slot
             self.safe_addstr(y, x, n, attr_num)
@@ -9010,6 +9419,9 @@ class App:
         active: bool,
     ) -> None:
         if w < 8 or h < 6:
+            return
+        if p.preview:
+            self.draw_preview(x, y, w, h, p.preview, active)
             return
         inner_w = w - 2
         rows = h - 5  # frame, header, separator, info line, frame
@@ -9152,18 +9564,8 @@ class App:
 
         # Scroll bar on the right frame
         n = len(p.files)
-        if n > rows and rows >= 3:
-            attr_sb = curses.color_pair(CP_SCROLL)
-            sx = x + w - 1
-            first, last = y + 2, y + 1 + rows
-            self.safe_addstr(first, sx, "▲", attr_sb)
-            self.safe_addstr(last, sx, "▼", attr_sb)
-            track = rows - 2
-            for i in range(track):
-                self.safe_addstr(first + 1 + i, sx, "░", attr_sb)
-            if track > 0:
-                pos = round((track - 1) * p.cursor / max(n - 1, 1))
-                self.safe_addstr(first + 1 + pos, sx, "■", attr_sb)
+        if n > rows:
+            self.draw_scroll_bar(x + w - 1, y + 2, rows, p.cursor, n - 1)
 
         # Mini status: the file under this panel's cursor
         if self.search_mode and active:
@@ -9200,6 +9602,101 @@ class App:
         if suffix and len(counter) + len(suffix) + 4 < w:
             style = attr_tagged | curses.A_BOLD if p.tagged else attr_border
             self.safe_addstr(bottom, x + w - 2 - len(suffix), suffix, style)
+
+    def draw_scroll_bar(
+        self, x: int, y: int, rows: int, pos: int, last: int
+    ) -> None:
+        """Vertical scroll bar with the thumb at pos of 0..last."""
+        if rows < 3:
+            return
+        attr = curses.color_pair(CP_SCROLL)
+        self.safe_addstr(y, x, "▲", attr)
+        self.safe_addstr(y + rows - 1, x, "▼", attr)
+        track = rows - 2
+        for i in range(track):
+            self.safe_addstr(y + 1 + i, x, "░", attr)
+        thumb = round((track - 1) * pos / max(last, 1))
+        self.safe_addstr(y + 1 + thumb, x, "■", attr)
+
+    def draw_preview(
+        self, x: int, y: int, w: int, h: int, v: Preview, active: bool
+    ) -> None:
+        """A file preview in place of a panel's file list."""
+        info = v.info is not None
+        hint_esc = ("Esc", "Back" if v.full else "Close")
+        hint_full = ("f", "Panels" if v.full else "Full")
+        v = v.info or v
+        inner_w, rows = w - 2, h - 2
+        total = v.count(inner_w)
+        last_top = max(total - rows, 0)
+        v.rows = rows
+        v.top = min(v.top, last_top)
+        v.clamp_left(inner_w)
+
+        fr = self.FRAME_DOUBLE if active else self.FRAME_SINGLE
+        attr_border = curses.color_pair(CP_BORDER)
+        if active:
+            attr_border |= curses.A_BOLD
+        attr_def = curses.color_pair(CP_DEF)
+        bottom = y + h - 1
+        self.safe_addstr(
+            y, x, fr["tl"] + fr["h"] * inner_w + fr["tr"], attr_border
+        )
+        self.safe_addstr(
+            bottom, x, fr["bl"] + fr["h"] * inner_w + fr["br"], attr_border
+        )
+        title = v.title.translate(_PREVIEW_CHARS)
+        self.safe_addstr(
+            y,
+            x + 2,
+            f" {shorten_name(title, max(inner_w - 4, 1))} ",
+            curses.color_pair(CP_CURSOR) if active else attr_border,
+        )
+
+        offset_w = v.hex_columns(inner_w)[1] if v.hex else 0
+        for i in range(rows):
+            row_y = y + 1 + i
+            line = v.row(v.top + i, inner_w) if v.top + i < total else ""
+            self.safe_addstr(row_y, x, fr["v"], attr_border)
+            self.draw_string(x + 1, row_y, line, inner_w, attr_def)
+            if offset_w:
+                self.safe_addstr(
+                    row_y,
+                    x + 1,
+                    line[:offset_w],
+                    curses.color_pair(CP_HEADER) | curses.A_BOLD,
+                )
+            self.safe_addstr(row_y, x + w - 1, fr["v"], attr_border)
+        if last_top:
+            self.draw_scroll_bar(x + w - 1, y + 1, rows, v.top, last_top)
+
+        if v.note:
+            if active:
+                self.draw_hints(
+                    x + w - 2,
+                    bottom,
+                    [hint_esc, hint_full, ("i", "File" if info else "Info")],
+                    left=x + 2,
+                )
+            return
+        percent = min(v.top + rows, total) * 100 // total
+        status = f" {'Hex' if v.hex else 'Text'} {percent}%"
+        if v.truncated:
+            first = "first " if inner_w >= 50 else ""
+            status += f" of {first}{format_size(len(v.data))}"
+        status = take_width(status + " ", inner_w - 2)
+        self.safe_addstr(bottom, x + 2, status, attr_border)
+        if active:
+            hints = [hint_esc, ("i", "Info"), hint_full]
+            if not v.hex:
+                hints.append(("w", "Unwrap" if v.wrap else "Wrap"))
+            hints.append(("v", "Text" if v.hex else "Hex"))
+            self.draw_hints(
+                x + w - 2,
+                bottom,
+                hints,
+                left=x + 2 + len(status),
+            )
 
     def draw_file_info(
         self, p: Panel, x: int, y: int, w: int, attr: int
@@ -9496,6 +9993,16 @@ class App:
             ("letters", "jump to a matching name"),
             ("Ctrl-S, Down", "next match"),
             ("Ctrl-R, Up", "previous match"),
+        ]
+        sections["Preview (v, then Tab)"] = [
+            ("v", "switch text / hex"),
+            ("w", "wrap / unwrap long lines"),
+            ("Left, Right", "scroll sideways (unwrapped)"),
+            ("i", "file information"),
+            ("f", "full screen / panels"),
+            ("arrows, PgUp/PgDn", "scroll"),
+            ("Esc", "leave full screen, close"),
+            ("q", "close"),
         ]
         sections["Anywhere"] = [
             ("F9, Alt-F...", "menu bar (Alt = Esc, letter)"),
@@ -11347,6 +11854,10 @@ class App:
         if self.cmd_mode > 0:
             self.handle_cmd_key(key)
             return
+        preview = self.panels[self.active].preview
+        if preview:
+            self.handle_preview_key(key, preview)
+            return
 
         # ESC + key → meta combo, ESC ESC → main screen
         if key == 27:
@@ -11376,6 +11887,73 @@ class App:
         else:
             log.debug("key %s: not bound", key_name(key))
 
+    # Actions that work while the active panel shows a preview. The others
+    # would act on the file list hidden behind it.
+    PREVIEW_ACTIONS = (
+        "switch-panel",
+        "swap-panels",
+        "reload",
+        "main-screen",
+        "processes",
+        "path-viewer",
+        "env-viewer",
+        "toggle-theme",
+        "help",
+        "quit",
+    )
+
+    def handle_preview_key(self, key: int, v: Preview) -> None:
+        """Keys of a preview in the active panel; the scrolling keys are
+        the ones bound to the cursor actions of a file list."""
+        if v.full and key == 27:
+            v.full = False
+            return
+        if key == 27 or (is_text(key) and chr(key) == "q"):
+            self.panels[self.active].preview = None
+            return
+        if is_text(key) and chr(key) == "f":
+            v.full = not v.full
+            return
+        if is_text(key) and chr(key) in "vV":
+            v.toggle_mode()
+            return
+        if is_text(key) and chr(key) == "i":
+            v.toggle_info()
+            return
+        if is_text(key) and chr(key) == "w":
+            if not (v.info or v.note or v.hex):
+                self.preview_wrap = v.wrap = not v.wrap
+            return
+        target = self.keytab.get(key, "")
+        if target in ("switch-panel", "swap-panels"):
+            v.full = False  # show the file list that is going to be active
+        v = v.info or v  # the page to scroll
+        if v.scrolls_sideways() and key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+            step = 8 if key == curses.KEY_RIGHT else -8
+            v.left = max(v.left + step, 0)  # the end is clamped when drawn
+            return
+        half = max(v.rows // 2, 1)
+        steps = {
+            "up": -1,
+            "down": 1,
+            "page-up": -v.rows,
+            "page-down": v.rows,
+            "half-page-up": -half,
+            "half-page-down": half,
+        }
+        if target in steps:
+            v.scroll_to(v.top + steps[target])
+        elif key == 32:
+            v.scroll_to(v.top + v.rows)
+        elif target == "top":
+            v.scroll_to(0)
+        elif target == "bottom":
+            v.scroll_to(1 << 30)  # clamped when drawn
+        elif target in self.PREVIEW_ACTIONS:
+            self.run_target(target)
+        else:
+            log.debug("key %s: not used in a preview", key_name(key))
+
     def handle_help_key(self, key: int) -> None:
         if key in (curses.KEY_UP, 16):
             self.help_offset -= 1
@@ -11404,10 +11982,20 @@ class App:
             self.scr.refresh()
             # Wake up periodically while an OAuth login is live so the
             # remaining time in the panel header keeps counting down.
-            self.scr.timeout(30000 if OAUTH_SESSIONS else -1)
+            timeout = 30000 if OAUTH_SESSIONS else -1
+            # A preview follows the cursor once no key is waiting, so that
+            # a held arrow key is not slowed down by reading every file.
+            stale = self.stale_preview()
+            if stale:
+                fs = self.panels[self.active].fs
+                local = isinstance(fs, (LocalFS, GrepFS))
+                timeout = 0 if local else PREVIEW_FOLLOW_DELAY
+            self.scr.timeout(timeout)
             try:
                 key = self.scr.get_wch()
             except curses.error:
+                if stale:
+                    self.follow_preview()
                 continue
             key = to_key(key)
             if key == 3:  # Ctrl-C

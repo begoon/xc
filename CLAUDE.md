@@ -234,6 +234,17 @@ Detection is probe-based: iterate `probes` list, first match wins. Add new VFS t
 - `Panel.sort_mode`/`sort_reverse` (`SORT_MODES`), `show_hidden`, `hide_modified` (`M`, no Modified column: `render_file`/`panel_columns`), `filter` (fnmatch glob, dirs kept; `f` sets, `F` = `clear-filter`; drawn after the path in the top border as white on red `[glob]` via `CP_DLG_RED`, the path is cut first) applied by `arrange()`; `sort_panel_files()` keeps dirs first. `reload()` keeps cursor name, tags and dir sizes
 - `Panel.chdir(path, select)` unwinds the VFS stack; `_note_chdir` -> `on_chdir` -> `App.note_dir` feeds `dir_history` (`H`) and `prev_dir` (`-`). `AppState` saves `sort`, `show_hidden`, `hide_modified` (all per panel; a single `show_hidden` bool from older versions applies to both), `dir_history`
 
+### Preview (`v`)
+
+- `App.action_preview` loads the active panel's file into `Preview` (`Panel.preview` of the other panel; its file list stays loaded underneath); `v` again closes it. `run()` follows the cursor: while `stale_preview()`, `get_wch` waits 0 ms (local/GrepFS) or `PREVIEW_FOLLOW_DELAY` and `follow_preview()` runs only when no key arrived. `load_preview()` never raises or opens a box: directories, errors, cancelled reads and followed non-local files over `PREVIEW_FOLLOW_LIMIT` give a `note` preview (`unloaded`: `v` loads it instead of closing). `_read_preview` reads at most `PREVIEW_LIMIT` + 1 bytes (local/GrepFS directly, regular files only; other VFS through `transfer()`)
+- `looks_binary()` picks the initial mode from the first `PREVIEW_SAMPLE` bytes. `Preview.count(width)` lays out the rows (cached by mode, wrapping and width) and keeps the position when they change; `row(i, width)` renders one. `hex_columns()` fits 8 bytes per row with 5-digit offsets into an 80-column terminal's panel
+- `draw_panel` hands over to `draw_preview`; `draw_scroll_bar` is shared
+- With a preview in the active panel all keys go to `handle_preview_key`: scrolling reuses the keys bound to `up`, `page-down`, ..., and only `PREVIEW_ACTIONS` pass through, so that delete, move etc. never act on the hidden file list (`key_bar_items` blanks the others and `draw_key_bar` leaves out keys without a label)
+- `w` toggles `Preview.wrap` (default from `App.preview_wrap`, session only). Unwrapped text scrolls sideways by `left` cells (`skip_cells()`, clamped by `clamp_left()` when drawn) with Left/Right; `_line_of` maps rows to text lines so that `count()` keeps the first line shown
+- `f` toggles `Preview.full`: `draw()` then draws only the active panel, over the full width. `Esc` leaves full screen before closing; switching or swapping panels resets it
+- `i` in the preview: `Preview.toggle_info()` puts a separate `Preview` with the `file_info()` text in `v.info`; drawing and scrolling use `v.info or v`. `sniff_file()` runs `file -b` on the local path (`-L`), or on the loaded data via stdin for other VFS
+- Tests: `tests/test_preview.py`
+
 ### Command line
 
 - `expand_macro(cmd, local_path=None)` is the single macro expander (`%%` = `%`). `action_run(cmd, fire_and_forget, background)` runs in `shell_cwd()` (the panel's local dir); a trailing `&` (not `&&`) or `%&` -> `run_background()`; `pause_after_run(rc)` follows conf `pause`; `reload_after_command()` reloads the active panel and a plain local other panel

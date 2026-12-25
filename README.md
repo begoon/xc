@@ -4,6 +4,10 @@ A two-panel console file manager inspired by Midnight Commander, written in Pyth
 
 ![xc](https://raw.githubusercontent.com/begoon/xc/main/xc.png)
 
+The file viewer (`v`), here showing a hex dump:
+
+![xc file viewer](https://raw.githubusercontent.com/begoon/xc/main/xc-viewer.png)
+
 ## Intro
 
 The Python version of xc is a single self-contained script (`xc.py`) that runs via [uv](https://docs.astral.sh/uv/). This means:
@@ -276,6 +280,27 @@ Example setup:
 ### Editor (`e`) and view (`F3`, `F4`)
 
 `F3` views the file with `viewer` and `F4` edits it with `editor` from `~/.xc/xc.conf` (defaults: `less %F`, and `$VISUAL`, `$EDITOR` or `vi` with `%F`). Press `e` for a menu of other editors and viewers (`vi`, `mcedit`, `mcview`, `less`, `jq`, `xxd`). These launch external commands with the current file path substituted via macros (see below). On remote VFS (SSH, S3, GCS, OCI, GDrive, Dropbox), the file is automatically downloaded to a temp location, opened locally, and uploaded back if modified.
+
+### Preview (`v`)
+
+`v` shows the file under the cursor in the opposite panel and keeps the focus in the file list. While the preview is open it follows the cursor: moving to another file shows that file. Press `v` again to close it.
+
+In archives and on remotes the next file is read once the cursor rests for a moment, and files over 8 MB are read only when you press `v`.
+
+Binary files (NUL bytes, invalid UTF-8 or many control characters in the first 8 KB) open as a hex dump with offsets, bytes and characters; everything else opens as wrapped text (UTF-8, or UTF-16 with a BOM). Press `Tab` to move to the preview:
+
+| Key                 | Action                                              |
+| ------------------- | --------------------------------------------------- |
+| `v`                 | Switch between text and hex                         |
+| `w`                 | Wrap or unwrap long text lines; kept for the next files until you quit |
+| `Left` / `Right`    | Scroll sideways when lines are not wrapped, otherwise page up / down |
+| `i`                 | File information: path, size, date, mode, owner, and the type found by the Unix `file` program; `i` again goes back |
+| Panel movement keys | Scroll (`Up`, `Down`, `PgUp`, `PgDn`, `Home`, `End`, ...) |
+| `Space`             | Page down                                           |
+| `f`                 | Full screen: the preview takes the space of both panels; `f`, `Esc` or `Tab` brings the panels back |
+| `Esc` / `q`         | Close the preview (`Esc` leaves full screen first)  |
+
+Only the first 1 MB of a file is shown; use `F3` for the rest. The preview also works inside archives and on remotes, where `Esc` cancels a long read. File commands and menus are off while the preview is the active panel, since its file list is hidden.
 
 ### File associations (`Enter`)
 

@@ -6,6 +6,22 @@ and this project loosely follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- File viewer: `v` (also File -> Preview in the other panel) shows the file
+  under the cursor in the opposite panel and follows the cursor. Binary files
+  open as a hex dump, everything else as text. `Tab` moves to the viewer:
+  - `v` switches between text and hex;
+  - `w` wraps or unwraps long lines (`Left`/`Right` scroll sideways);
+  - `f` shows the viewer over both panels;
+  - `i` shows file information, including the type found by the Unix `file`
+    program;
+  - `Esc` closes it.
+
+### Changed
+
+- The function key bar leaves out keys that have no action.
+
 ## [0.2.64] - 2026-12-24
 
 ### Added
